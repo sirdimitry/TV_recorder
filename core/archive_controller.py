@@ -41,7 +41,7 @@ def build_request(channel, day, start, end, *, now=None):
     return ArchiveRequest(channel, begin, finish)
 
 
-def build_interval_request(channel, begin, finish, *, now=None):
+def parse_archive_interval(begin, finish, *, now=None, max_duration=None):
     try:
         def parse(value):
             fmt = '%d.%m.%Y %H:%M:%S' if value.count(':') == 2 else '%d.%m.%Y %H:%M'
@@ -49,10 +49,17 @@ def build_interval_request(channel, begin, finish, *, now=None):
         start, end = parse(begin), parse(finish)
     except ValueError:
         raise ValueError('Введите дату и время: ДД.ММ.ГГГГ ЧЧ:ММ:СС.') from None
-    if not 0 < (end-start).total_seconds() <= MAX_ARCHIVE_SECONDS:
+    if max_duration is not None and not 0 < (end - start).total_seconds() <= max_duration:
         raise ValueError('Конец должен быть позже начала. Длительность фрагмента — до 4 часов.')
+    if end <= start:
+        raise ValueError('Конец должен быть позже начала.')
     if end > (now or datetime.now(MOSCOW)):
         raise ValueError('Этот интервал ещё не закончился. Выберите прошедшее время.')
+    return start, end
+
+
+def build_interval_request(channel, begin, finish, *, now=None):
+    start, end = parse_archive_interval(begin, finish, now=now, max_duration=MAX_ARCHIVE_SECONDS)
     return ArchiveRequest(channel, start, end)
 
 

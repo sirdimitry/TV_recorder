@@ -22,6 +22,7 @@ from gui.status_bar import StatusBar
 from gui.recording_panel import RecordingPanel
 from gui.tab_strip import TabStrip
 from gui.archive_panel import ArchivePanel
+from gui.qr_search_panel import QRSearchPanel
 from core.link_resolver import resolve_link, guess_type
 from core.storage import Storage, StorageError
 from core.scheduler import RecordingScheduler
@@ -459,6 +460,7 @@ class AppWindow:
         self.root.bind('<Command-Key-2>', lambda _: self.workspace_tabs.set('archive'))
         self.root.bind('<Command-Key-3>', lambda _: self.workspace_tabs.set('links'))
         self.root.bind('<Command-Key-4>', lambda _: self.workspace_tabs.set('downloads'))
+        self.root.bind('<Command-Key-5>', lambda _: self.workspace_tabs.set('qr'))
         menubar.add_cascade(label="Окно", menu=window_menu)
 
         self.root.config(menu=menubar)
@@ -493,7 +495,8 @@ class AppWindow:
 
         self.workspace_tabs = TabStrip(
             self.root, tabs=[('live', 'Эфир и записи', 'tv'), ('archive', 'Архив', 'calendar'),
-                             ('links', 'Мои ссылки', 'link'), ('downloads', 'Загрузки', 'download')],
+                             ('links', 'Мои ссылки', 'link'), ('downloads', 'Загрузки', 'download'),
+                             ('qr', 'Поиск QR', 'grid')],
             command=self._on_workspace_changed, colors=c)
         self.workspace_tabs.pack(fill='x', padx=18, pady=(0, 12))
 
@@ -577,17 +580,30 @@ class AppWindow:
         self.status_bar = StatusBar(self.root)
         self.status_bar.pack(fill='x', side='bottom')
         self.archive_panel = ArchivePanel(self.root)
+        self.qr_panel = QRSearchPanel(self.root, self.archive_panel.controller, self.storage,
+                                      self._open_qr_result)
+
+    def _open_qr_result(self, provider, channel, point):
+        self.archive_panel.prepare_playback(provider, channel, point)
+        self.workspace_tabs.set('archive')
 
     def _on_workspace_changed(self, key):
-        if key == 'archive':
+        if key != 'archive':
+            self.archive_panel.deactivate()
+            self.archive_panel.pack_forget()
+        if key != 'qr':
+            self.qr_panel.pack_forget()
+        if key in {'archive', 'qr'}:
             self.paned.pack_forget()
             self.preview_panel.clear()
             self.btn_toolbar_check.pack_forget()
-            self.archive_panel.pack(fill='both', expand=True, padx=18, pady=(0, 10), before=self.status_bar)
-            self.archive_panel.activate()
+            panel = self.archive_panel if key == 'archive' else self.qr_panel
+            panel.pack(fill='both', expand=True, padx=18, pady=(0, 10), before=self.status_bar)
+            if key == 'archive':
+                self.archive_panel.activate()
+            else:
+                self.qr_panel.refresh_channels()
         else:
-            self.archive_panel.deactivate()
-            self.archive_panel.pack_forget()
             self.paned.pack(fill='both', expand=True, padx=18, pady=(0, 10), before=self.status_bar)
             self._on_left_tab_changed('channels' if key == 'live' else key)
 
@@ -1488,6 +1504,7 @@ class AppWindow:
         self.root._page_host.close()
         self.root.title("TV Recorder — завершение…")
         RecordingMonitorWindow.close_if_open()
+        self.qr_panel.begin_shutdown()
         self.archive_panel.begin_shutdown()
         self.preview_panel.stop()
         self.scheduler.stop()
@@ -1497,6 +1514,7 @@ class AppWindow:
 
         def shutdown():
             try:
+                self.qr_panel.shutdown()
                 self.archive_panel.controller.shutdown()
             except Exception:
                 logger.exception('Ошибка при закрытии архива')

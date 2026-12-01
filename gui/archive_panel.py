@@ -736,6 +736,18 @@ class ArchivePanel(ctk.CTkFrame):
         if self._saved_path and Path(self._saved_path).exists():
             subprocess.Popen(['open', '-R', self._saved_path])
 
+    def prepare_playback(self, provider, channel, point):
+        """Set a QR result as the next archive position before activation."""
+        self.deactivate()
+        self.source.set(next(label for label, key in PROVIDERS.items() if key == provider))
+        self._selected = None
+        self.search.set('')
+        self.group.set('Все регионы')
+        self.availability.set('Все каналы')
+        self._populate_channels()
+        self._select(channel)
+        self._seek_to(point)
+
     def activate(self):
         if not self._active:
             self._active = True

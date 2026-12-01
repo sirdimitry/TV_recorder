@@ -1,3 +1,8 @@
+## 1.1.54 — 2026-12-01
+
+- Search for QR codes in live and archived TV streams by channel, time range and screen region.
+- Show each appearance with its timestamp, preview and decoded text.
+
 ## 1.1.53 — 2026-11-26
 
 - Prepare HLS channel variants before the scheduled start and use the original playlist if preparation is still pending.

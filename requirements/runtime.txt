@@ -9,6 +9,7 @@ yt-dlp>=2025.06.01
 plyer>=2.1.0
 customtkinter>=6.0.0
 Pillow>=10.0.0
+opencv-python>=4.10,<6
 # Окно встроенного браузера для "режима браузера" (core/screen_capture.py) —
 # на macOS тянет за собой pyobjc и использует системный WKWebView.
 pywebview>=5.0

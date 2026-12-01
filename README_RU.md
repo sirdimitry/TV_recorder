@@ -219,9 +219,9 @@ MP4** из пригодных частей, без ручного нажатия
 
 ## Установка приложения
 
-**Версия 1.1.48 доступна в виде готового DMG для Mac с Apple Silicon.**
-Скачайте [TV Recorder 1.1.53 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.1.53/TV_Recorder_v1.1.53_Apple_Silicon.dmg)
-или откройте [описание релиза и контрольную сумму SHA-256](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.1.53).
+**Версия 1.1.54 доступна в виде готового DMG для Mac с Apple Silicon.**
+Скачайте [TV Recorder 1.1.54 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.1.54/TV_Recorder_v1.1.54_Apple_Silicon.dmg)
+или откройте [описание релиза и контрольную сумму SHA-256](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.1.54).
 
 Скачайте [последний готовый DMG](https://github.com/sirdimitry/TV_recorder/releases/latest) с GitHub, откройте его и перетащите **TV Recorder** в **Applications**.
 На [странице последнего релиза](https://github.com/sirdimitry/TV_recorder/releases/latest) указана актуальная версия и доступен установщик. Приложение
@@ -387,6 +387,11 @@ workflow само по себе не означает успешного вып�
 заново. Автоматическая проверка локального Range-сервера не заменяет проверку
 реальной доступности YouTube из вашей сети.
 
+
+## Поиск QR
+
+Поиск QR-кодов в прямом эфире и архиве по каналу, интервалу времени и выбранным
+областям экрана. Найденный кадр можно открыть по его времени в архиве.
 
 ## Навигация и прогресс (1.1.51)
 
