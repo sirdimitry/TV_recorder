@@ -1,3 +1,13 @@
+## 1.1.55 — 2026-12-01
+
+- Search local video files for QR codes and show their positions in the file.
+
+## [1.1.56] - 2026-12-01
+
+- See the accompanying Git commit message for details.
+- Export a selected appearance as MP4 with up to 10 seconds of context on each side.
+- Retry transient archive connection failures once per interval.
+
 ## 1.1.54 — 2026-12-01
 
 - Search for QR codes in live and archived TV streams by channel, time range and screen region.

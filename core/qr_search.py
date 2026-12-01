@@ -1,17 +1,22 @@
 """Sample archive or live video in memory and group repeated QR detections."""
 import asyncio
 import math
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from io import BytesIO
 
 import cv2
+import httpx
 import numpy as np
 from PIL import Image
 
 from core.archive_controller import session_for
 from core.tv_archive import ArchiveRequest, BASE_URL, DEFAULT_UA, MOSCOW
+from core.media_probe import probe_media
 from utils.logger import logger
 
 SAMPLE_RATE = 2
@@ -23,9 +28,32 @@ SAMPLE_STEP = timedelta(seconds=1 / SAMPLE_RATE)
 @dataclass
 class QRMatch:
     text: str
-    start: datetime
-    end: datetime
+    start: datetime | timedelta
+    end: datetime | timedelta
     image: bytes
+
+
+def clip_bounds(match, duration):
+    padding = timedelta(seconds=10)
+    return max(timedelta(), match.start - padding), min(duration, match.end + padding)
+
+
+def export_clip(source, destination, start, end):
+    source, destination = Path(source).resolve(), Path(destination).resolve()
+    if source == destination or (destination.exists() and source.samefile(destination)):
+        raise ValueError('Выбери другое имя для фрагмента.')
+    with TemporaryDirectory(prefix='.qr-', dir=destination.parent) as folder:
+        temporary = Path(folder) / 'clip.mp4'
+        result = subprocess.run(
+            ['ffmpeg', '-nostdin', '-v', 'error', '-ss', str(start.total_seconds()), '-i', str(source),
+             '-t', str((end-start).total_seconds()), '-map', '0:v:0', '-map', '0:a?',
+             '-c:v', 'libx264', '-preset', 'fast', '-crf', '18', '-pix_fmt', 'yuv420p',
+             '-c:a', 'aac', '-movflags', '+faststart', str(temporary)],
+            capture_output=True, text=True, timeout=max(120, (end-start).total_seconds()*5))
+        if result.returncode or not probe_media(temporary).has_video:
+            logger.warning('Поиск QR: ошибка экспорта: %s', result.stderr.strip()[-500:])
+            raise RuntimeError('Не удалось сохранить фрагмент MP4.')
+        temporary.replace(destination)
 
 
 def region_box(index, width, height):
@@ -63,7 +91,7 @@ async def frames(url, headers, *, offset=0, duration=None, live=False):
         cmd += ['-rw_timeout', '15000000']
         if headers:
             cmd += ['-headers', ''.join(f'{key}: {value}\r\n' for key, value in headers.items())]
-    if not live and '.m3u8' in url:
+    if network and not live and '.m3u8' in url:
         cmd += ['-live_start_index', '0']
     if live:
         cmd += ['-re']
@@ -147,6 +175,31 @@ class QRScanner:
         if count < math.ceil(duration * SAMPLE_RATE) - 1 or not count:
             raise RuntimeError('Поток оборвался до конца интервала.')
 
+    async def local_file(self, path):
+        probe = await asyncio.to_thread(probe_media, path)
+        duration = probe.video_duration or probe.duration
+        if not probe.has_video or not duration:
+            raise RuntimeError(probe.error or 'Не удалось определить длительность видео.')
+        end = timedelta(seconds=duration)
+        self.events.put(('file_duration', end))
+        await self.scan(str(path), {}, start=timedelta(), end=end,
+                        progress=lambda moment: self.events.put(
+                            ('progress', (moment.total_seconds() / duration, moment))))
+        self.events.put(('progress', (1, end)))
+
+    async def _probe_archive(self, request):
+        for attempt in range(2):
+            try:
+                async with asyncio.timeout(45), session_for(request.channel) as session:
+                    return await session.probe(request)
+            except Exception as error:
+                transient = isinstance(error, TimeoutError) or isinstance(
+                    error.__cause__, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError))
+                if attempt or not transient:
+                    raise
+                self.events.put(('status', f'Повтор подключения · {request.start:%d.%m.%Y %H:%M:%S}'))
+                await asyncio.sleep(.8)
+
     async def archive(self, channel, start, end):
         total = (end - start).total_seconds()
         cursor = start
@@ -155,8 +208,7 @@ class QRScanner:
             stop = min(end, cursor + ARCHIVE_WINDOW, midnight)
             self.events.put(('status', f'Подключение к архиву · {cursor:%d.%m.%Y %H:%M:%S}'))
             try:
-                async with asyncio.timeout(45), session_for(channel) as session:
-                    plan = await session.probe(ArchiveRequest(channel, cursor, stop))
+                plan = await self._probe_archive(ArchiveRequest(channel, cursor, stop))
                 headers = getattr(plan, 'headers', {'User-Agent': DEFAULT_UA, 'Referer': plan.page_url,
                                                     'Origin': BASE_URL})
                 await self.scan(plan.manifest_url, headers, start=cursor, end=stop, offset=plan.offset,

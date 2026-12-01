@@ -29,6 +29,8 @@ Live preview, scheduled recordings, and recording progress in one window.
 Scan live TV or an archive time range for QR codes. Select a channel and one
 or more screen regions, then open a match at its archive timestamp.
 
+Choose **Video from disk** to scan a downloaded file offline. Results show the position in the file. Select an appearance to save an MP4 with up to 10 seconds before and after it. Archive search retries a transient connection error once per interval.
+
 ## Recording reliability
 
 TV Recorder is built to preserve useful output when a source is unstable:
@@ -72,9 +74,9 @@ changed in Settings.
 
 ## Install the macOS app
 
-**Version 1.1.54 is available as a ready-to-install DMG for Apple Silicon Macs.**
-Download [TV Recorder 1.1.54 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.1.54/TV_Recorder_v1.1.54_Apple_Silicon.dmg)
-or see the [release notes and SHA-256 checksum](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.1.54).
+**Version 1.1.55 is available as a ready-to-install DMG for Apple Silicon Macs.**
+Download [TV Recorder 1.1.55 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.1.55/TV_Recorder_v1.1.55_Apple_Silicon.dmg)
+or see the [release notes and SHA-256 checksum](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.1.55).
 
 Download the [latest ready-to-install DMG](https://github.com/sirdimitry/TV_recorder/releases/latest) from GitHub, open it, and drag **TV Recorder** to **Applications**.
 The [latest release page](https://github.com/sirdimitry/TV_recorder/releases/latest) lists the current version and its installer.

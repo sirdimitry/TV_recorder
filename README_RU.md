@@ -219,9 +219,9 @@ MP4** из пригодных частей, без ручного нажатия
 
 ## Установка приложения
 
-**Версия 1.1.54 доступна в виде готового DMG для Mac с Apple Silicon.**
-Скачайте [TV Recorder 1.1.54 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.1.54/TV_Recorder_v1.1.54_Apple_Silicon.dmg)
-или откройте [описание релиза и контрольную сумму SHA-256](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.1.54).
+**Версия 1.1.55 доступна в виде готового DMG для Mac с Apple Silicon.**
+Скачайте [TV Recorder 1.1.55 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.1.55/TV_Recorder_v1.1.55_Apple_Silicon.dmg)
+или откройте [описание релиза и контрольную сумму SHA-256](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.1.55).
 
 Скачайте [последний готовый DMG](https://github.com/sirdimitry/TV_recorder/releases/latest) с GitHub, откройте его и перетащите **TV Recorder** в **Applications**.
 На [странице последнего релиза](https://github.com/sirdimitry/TV_recorder/releases/latest) указана актуальная версия и доступен установщик. Приложение
@@ -392,6 +392,8 @@ workflow само по себе не означает успешного вып�
 
 Поиск QR-кодов в прямом эфире и архиве по каналу, интервалу времени и выбранным
 областям экрана. Найденный кадр можно открыть по его времени в архиве.
+
+Выбери **«Видео с диска»** для поиска в скачанном файле без интернета. В результатах указано время от начала файла. Выбери появление QR и нажми **«Сохранить фрагмент»**, чтобы получить MP4 с запасом до 10 секунд до появления и после исчезновения. При временной сетевой ошибке архивный запрос повторяется один раз на интервал.
 
 ## Навигация и прогресс (1.1.51)
 
