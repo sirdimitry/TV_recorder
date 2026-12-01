@@ -7,6 +7,7 @@ import threading
 import httpx
 import ssl
 import truststore
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from queue import Queue
@@ -67,14 +68,22 @@ def session_for(channel):
     return StreamArchiveSession(channel) if isinstance(channel, StreamArchiveChannel) else ArchiveSession()
 
 
+@dataclass(eq=False)
+class ArchiveDownload:
+    request: ArchiveRequest
+    progress: ArchiveProgress = field(default_factory=ArchiveProgress)
+    status: str = 'В очереди'
+    output: Path | None = None
+    error: str = ''
+
+
 class ArchiveController:
     def __init__(self):
         self.events = Queue()
-        self.progress = ArchiveProgress()
         self._closed = False
         self._checking = set()
         self.catalog = {'ngenix': stream_channels(), 'ontvtime': CHANNELS}
-        self._download = None
+        self._download_lock = asyncio.Lock()
         self._preview_session = None
         self._preview_generation = 0
         self._loop = asyncio.new_event_loop()
@@ -239,43 +248,42 @@ class ArchiveController:
             self._submit(self._close_preview())
 
     def download(self, request, directory):
-        if self._closed or (self._download is not None and not self._download.done()):
-            return False
-        self.progress = ArchiveProgress()
-        self._download = self._submit(self._save(request, Path(directory), self.progress))
-        return True
+        if self._closed:
+            return None
+        job = ArchiveDownload(request)
+        self._submit(self._save(job, Path(directory)))
+        return job
 
-    async def _save(self, request, directory, progress):
+    async def _save(self, job, directory):
+        request, progress = job.request, job.progress
         try:
-            directory.mkdir(parents=True, exist_ok=True)
-            title = f'{request.channel.name}_{request.start:%Y-%m-%d_%H-%M-%S}_{request.end:%H-%M-%S}'
-            output = unique_media_path(directory, title)
-            # Work files stay on the destination volume; incomplete results
-            # never masquerade as a finished MP4 and cancel removes all parts.
-            with tempfile.TemporaryDirectory(prefix='.tvrec-archive-', dir=directory) as work:
-                async with session_for(request.channel) as session:
-                    plan = await session.probe(request, progress)
-                    result = await session.download(plan, Path(work), progress)
+            async with self._download_lock:
+                if progress.stop_requested or self._closed:
+                    raise ArchiveCanceled()
+                job.status = 'Загрузка'
+                directory.mkdir(parents=True, exist_ok=True)
+                title = f'{request.channel.name}_{request.start:%Y-%m-%d_%H-%M-%S}_{request.end:%H-%M-%S}'
+                output = unique_media_path(directory, title)
+                with tempfile.TemporaryDirectory(prefix='.tvrec-archive-', dir=directory) as work:
+                    async with session_for(request.channel) as session:
+                        plan = await session.probe(request, progress)
+                        result = await session.download(plan, Path(work), progress)
                     if progress.stop_requested:
                         raise ArchiveCanceled()
                     os.replace(result, output)
-            progress.percent = '100%'
-            progress.stage = 'Готово'
-            self.events.put(('saved', None, str(output)))
-            logger.info('Архив: сохранён %s, %s — %s → %s', request.channel.name,
-                        request.start.isoformat(), request.end.isoformat(), output)
+                job.output = output
+                progress.percent = '100%'
+                job.status = 'Готово'
+                logger.info('Архив: сохранён %s', output)
         except (ArchiveCanceled, asyncio.CancelledError):
-            self.events.put(('canceled', None, 'Загрузка отменена'))
+            job.status = 'Отменено'
         except Exception as error:
             logger.warning('Архив: загрузка не завершена: %s', error)
-            self.events.put(('download_error', None, str(error)))
-
-    def cancel(self):
-        self.progress.stop_requested = True
+            job.error = str(error)
+            job.status = 'Ошибка'
 
     def shutdown(self):
         self._closed = True
-        self.cancel()
         self._preview_generation += 1
         async def cleanup():
             await self._close_preview()

@@ -76,9 +76,9 @@ changed in Settings.
 
 ## Install the macOS app
 
-**Version 1.1.58 is available as a ready-to-install DMG for Apple Silicon Macs.**
-Download [TV Recorder 1.1.58 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.1.58/TV_Recorder_v1.1.58_Apple_Silicon.dmg)
-or see the [release notes and SHA-256 checksum](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.1.58).
+**Version 1.1.59 is available as a ready-to-install DMG for Apple Silicon Macs.**
+Download [TV Recorder 1.1.59 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.1.59/TV_Recorder_v1.1.59_Apple_Silicon.dmg)
+or see the [release notes and SHA-256 checksum](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.1.59).
 
 Download the [latest ready-to-install DMG](https://github.com/sirdimitry/TV_recorder/releases/latest) from GitHub, open it, and drag **TV Recorder** to **Applications**.
 The [latest release page](https://github.com/sirdimitry/TV_recorder/releases/latest) lists the current version and its installer.
@@ -88,6 +88,8 @@ may require **Control-click → Open** on the first launch.
 Screen recording fallback requires macOS permission in **System Settings →
 Privacy & Security → Screen & System Audio Recording**. Audio capture also
 requires a loopback device such as BlackHole.
+
+In Archive, **Download** adds the selected fragment to the Downloads tab. Archive fragments are downloaded one at a time, and each row shows the channel, Moscow time interval and progress. You can enter the next interval while the queue runs.
 
 Archive exports retry temporary connection errors on the affected request. If the retry limit is reached while fetching media, the error identifies the failed segment.
 

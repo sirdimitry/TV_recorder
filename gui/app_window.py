@@ -579,9 +579,16 @@ class AppWindow:
 
         self.status_bar = StatusBar(self.root)
         self.status_bar.pack(fill='x', side='bottom')
-        self.archive_panel = ArchivePanel(self.root)
+        self.archive_panel = ArchivePanel(self.root, self._archive_download_added)
         self.qr_panel = QRSearchPanel(self.root, self.archive_panel.controller, self.storage,
                                       self._open_qr_result)
+
+    def _archive_download_added(self, job):
+        self.download_list.add_archive_download(job, self._archive_download_count)
+        self.workspace_tabs.flash('downloads')
+
+    def _archive_download_count(self, count):
+        self.workspace_tabs.set_label('downloads', f'Загрузки · {count}' if count else 'Загрузки')
 
     def _open_qr_result(self, provider, channel, point):
         self.archive_panel.prepare_playback(provider, channel, point)

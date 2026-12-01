@@ -96,6 +96,9 @@ class DownloadList(ctk.CTkFrame):
         self.storage = storage
         self.on_add = on_add
         self.row_widgets: Dict[str, dict] = {}
+        self._archive_rows = {}
+        self._archive_active = set()
+        self._archive_poll_id = None
         self._empty_label: Optional[ctk.CTkLabel] = None
         # Общие шрифты для имени и текста ошибки — измеряются тем же
         # инстансом, которым рисуется текст (см. _elide_text/
@@ -136,6 +139,69 @@ class DownloadList(ctk.CTkFrame):
 
         self.scroll_frame = ctk.CTkScrollableFrame(self, fg_color='transparent')
         self.scroll_frame.pack(fill='both', expand=True, padx=6, pady=(0, 6))
+
+    def add_archive_download(self, job, on_count):
+        self._clear_empty_placeholder()
+        c = self.colors
+        request = job.request
+        row = ctk.CTkFrame(self.scroll_frame, fg_color=c['bg_tertiary'])
+        row.pack(fill='x', padx=4, pady=3)
+        row.columnconfigure(0, weight=1)
+        finish = f'{request.end:%H:%M:%S}' if request.start.date() == request.end.date() else f'{request.end:%d.%m %H:%M:%S}'
+        title = f'{request.channel.name} · {request.start:%d.%m.%Y %H:%M:%S}–{finish} МСК'
+        label = ctk.CTkLabel(row, text=title, anchor='w', width=1, font=self._name_font)
+        label.grid(row=0, column=0, sticky='ew', padx=8)
+        label.bind('<Configure>', lambda event: label.configure(
+            text=_elide_text(self._name_font, title, event.width)))
+        bar = ctk.CTkProgressBar(row, width=88, height=5, progress_color=c['accent'])
+        bar.grid(row=0, column=1, padx=4)
+        bar.set(0)
+        status = ctk.CTkLabel(row, width=112, text='В очереди', text_color=c['text_secondary'])
+        status.grid(row=0, column=2, padx=4)
+        button = ctk.CTkButton(row, text='Отменить', width=82, height=24,
+                               command=lambda: self._cancel_archive(job))
+        button.grid(row=0, column=3, padx=(4, 8), pady=4)
+        self._archive_rows[job] = (row, bar, status, button)
+        self._archive_active.add(job)
+        self._archive_on_count = on_count
+        if self._archive_poll_id is None:
+            self._poll_archive_downloads()
+        else:
+            on_count(len(self._archive_active))
+
+    def _poll_archive_downloads(self):
+        self._archive_poll_id = None
+        for job in tuple(self._archive_active):
+            _, bar, status, button = self._archive_rows[job]
+            state = job.status
+            percent = job.progress.percent
+            text = f'{state} {percent}' if state == 'Загрузка' else state
+            if status.cget('text') != text:
+                status.configure(text=text)
+                bar.set(float(percent.rstrip('%')) / 100)
+            if state in ('В очереди', 'Загрузка'):
+                continue
+            self._archive_active.discard(job)
+            if job.output:
+                button.configure(text='Показать', command=lambda path=job.output: self._reveal_file(str(path)))
+            elif job.error:
+                button.configure(text='Подробнее', command=lambda error=job.error: self._archive_error(error))
+            else:
+                button.configure(text='Отменено', state='disabled')
+        self._archive_on_count(len(self._archive_active))
+        if self._archive_active:
+            self._archive_poll_id = self.after(350, self._poll_archive_downloads)
+
+    def _archive_error(self, error):
+        from gui.inline_messages import messagebox
+        messagebox.showerror('Ошибка загрузки архива', error, parent=self.root)
+
+    def _cancel_archive(self, job):
+        job.progress.stop_requested = True
+        if job.status == 'В очереди':
+            job.status = 'Отменено'
+        button = self._archive_rows[job][3]
+        button.configure(state='disabled', text='Отмена…')
 
     def load_downloads(self, items: List[Dict]):
         for widget in self.scroll_frame.winfo_children():
@@ -479,6 +545,9 @@ class DownloadList(ctk.CTkFrame):
     def _open_folder(self, download_id: str):
         item = self.row_widgets.get(download_id, {}).get('item', {})
         output_path = item.get('output_path')
+        self._reveal_file(output_path)
+
+    def _reveal_file(self, output_path):
         if not output_path or not Path(output_path).exists():
             return
         if sys.platform == 'darwin':
@@ -528,7 +597,7 @@ class DownloadList(ctk.CTkFrame):
             widgets['row'].destroy()
 
     def _clear_all(self):
-        if not self.row_widgets and not (self.storage and self.storage.get_downloads()):
+        if not self.row_widgets and not self._archive_rows and not (self.storage and self.storage.get_downloads()):
             return
         from gui.inline_messages import messagebox
         if not messagebox.askyesno(
@@ -548,6 +617,12 @@ class DownloadList(ctk.CTkFrame):
         if self.storage:
             self.storage.delete_all_downloads()
         self._last_queued_status.clear()
+        for job in self._archive_active:
+            job.progress.stop_requested = True
+        self._archive_active.clear()
+        if self._archive_rows:
+            self._archive_rows.clear()
+            self._archive_on_count(0)
         self.load_downloads([])
 
     def _on_downloader_update(self):

@@ -1,3 +1,7 @@
+## 1.1.59 — 2026-12-01
+
+- Queue archive fragments in Downloads, with per-fragment progress and a tab indicator.
+
 ## 1.1.58 — 2026-12-01
 
 - Paste or open a QR screenshot to fill the exact-match filter.

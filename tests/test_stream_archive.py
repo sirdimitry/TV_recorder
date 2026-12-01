@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 import tempfile
@@ -10,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from core.archive_media import ArchiveProgress
-from core.archive_controller import build_interval_request, session_for
+from core.archive_controller import ArchiveController, build_interval_request, session_for
 from core.stream_archive import (StreamArchiveChannel, StreamArchiveSession, parse_catalog,
                                  parse_timed_playlist, vod_url)
 from core.tv_archive import ArchiveRequest, ArchiveSourceError, ArchiveUnavailable, MOSCOW
@@ -34,6 +35,46 @@ def playlist(start=START-timedelta(seconds=2), *, live=False):
 
 
 class StreamArchiveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_archive_queue_processes_thirty_jobs_in_order(self):
+        controller = object.__new__(ArchiveController)
+        controller._closed = False
+        controller._download_lock = asyncio.Lock()
+        tasks = []
+
+        def submit(coro):
+            tasks.append(asyncio.create_task(coro))
+
+        controller._submit = submit
+        visited = []
+
+        class Session:
+            async def probe(self, request, progress):
+                visited.append(request.start)
+                await asyncio.sleep(0)
+                if request.start == START:
+                    raise ArchiveUnavailable('Missing interval')
+                return request
+
+            async def download(self, request, work, progress):
+                result = work / 'clip.mp4'
+                result.write_text(request.start.isoformat())
+                return result
+
+        @asynccontextmanager
+        async def open_session(channel):
+            yield Session()
+
+        with tempfile.TemporaryDirectory() as work, patch(
+                'core.archive_controller.session_for', open_session):
+            starts = [START + timedelta(minutes=i) for i in range(30)]
+            jobs = [controller.download(ArchiveRequest(CHANNEL, start, start + timedelta(seconds=10)), work)
+                    for start in starts]
+            jobs[1].progress.stop_requested = True
+            await asyncio.gather(*tasks)
+            self.assertEqual(visited, starts[:1] + starts[2:])
+            self.assertEqual([job.status for job in jobs], ['Ошибка', 'Отменено'] + ['Готово'] * 28)
+            self.assertEqual(len(list(Path(work).iterdir())), 28)
+
     async def test_download_retries_the_same_failed_request(self):
         calls = []
         def respond(request):

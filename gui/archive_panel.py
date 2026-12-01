@@ -1,8 +1,6 @@
 """Channel-first archive browsing, a dated playback cursor and exact clip export."""
-import subprocess
 import tkinter as tk
 from datetime import datetime, timedelta
-from pathlib import Path
 from queue import Empty
 from tkinter import ttk
 
@@ -27,14 +25,14 @@ def fit_preview_size(width, height):
 
 
 class ArchivePanel(ctk.CTkFrame):
-    def __init__(self, parent):
+    def __init__(self, parent, on_download):
         self.c = Config.COLORS
         super().__init__(parent, fg_color='transparent')
         self.controller = ArchiveController()
-        self._running, self._active, self._busy = True, False, False
+        self._on_download = on_download
+        self._running, self._active = True, False
         self._loading = False
         self._selected = None
-        self._saved_path = None
         self._results = dict(self.controller.cached)
         self._play_request = None
         self._seek_id = None
@@ -243,7 +241,7 @@ class ArchivePanel(ctk.CTkFrame):
         self._label(save_header, 'Фрагмент', size=14, weight='bold').pack(side='left')
         self.duration_label = self._label(save_header, 'Отметьте начало и конец', size=11, color='text_secondary')
         self.duration_label.pack(side='left', padx=12)
-        self.save_btn = self._button(save_header, 'Сохранить MP4', self._download, primary=True, width=145, height=32)
+        self.save_btn = self._button(save_header, 'Скачать', self._download, primary=True, width=145, height=32)
         self.save_btn.pack(side='right')
         self.start, self.end = tk.StringVar(value=initial.strftime(STAMP)), tk.StringVar(value=initial.strftime(STAMP))
         for column, label, variable, callback in [(0, 'Начало · дата и время', self.start, self._mark_start),
@@ -261,13 +259,6 @@ class ArchivePanel(ctk.CTkFrame):
         output.columnconfigure(0, weight=1)
         self.job_label = self._label(output, 'MP4 · до 4 часов · папка записей', size=10, color='text_secondary', anchor='w')
         self.job_label.grid(row=0, column=0, sticky='ew')
-        self.cancel_btn = self._button(output, 'Отменить', self.controller.cancel, width=75, height=24, state='disabled')
-        self.cancel_btn.grid(row=0, column=1, padx=(8, 0))
-        self.open_btn = self._button(output, 'Показать файл', self._reveal, width=105, height=24, state='disabled')
-        self.open_btn.grid(row=0, column=2, padx=(6, 0))
-        self.progress_bar = ctk.CTkProgressBar(save, height=4, progress_color=c['accent'])
-        self.progress_bar.grid(row=3, column=0, columnspan=2, sticky='ew', padx=12, pady=(0, 8))
-        self.progress_bar.set(0)
         for variable in (self.start, self.end):
             variable.trace_add('write', lambda *_: self._validate_interval())
         self._validate_interval()
@@ -452,7 +443,7 @@ class ArchivePanel(ctk.CTkFrame):
         except ValueError:
             self.duration_label.configure(text='Задайте начало и конец', text_color=self.c['text_secondary'])
             valid = False
-        self.save_btn.configure(state='normal' if valid and not self._busy else 'disabled')
+        self.save_btn.configure(state='normal' if valid else 'disabled')
 
     def _resize_workspace(self, _event=None):
         if self._resize_id is None:
@@ -610,13 +601,10 @@ class ArchivePanel(ctk.CTkFrame):
         except ValueError as error:
             self.job_label.configure(text=str(error), text_color=self.c['yellow'])
             return
-        if self.controller.download(request, Config.get_recordings_dir()):
-            self._busy = True
-            self.save_btn.configure(state='disabled')
-            self.cancel_btn.configure(state='normal')
-            self.progress_bar.set(0)
-            self.job_label.configure(text=f'Сохраняем {request.channel.name} · {request.duration / 60:.1f} мин',
-                                     text_color=self.c['text_secondary'])
+        job = self.controller.download(request, Config.get_recordings_dir())
+        if job:
+            self._on_download(job)
+            self.job_label.configure(text='Добавлено в «Загрузки»', text_color=self.c['green'])
 
     def _toggle_connection(self):
         if self.connection.winfo_ismapped():
@@ -686,7 +674,7 @@ class ArchivePanel(ctk.CTkFrame):
                     self.preview.show(value.request.channel.name, value.manifest_url, headers,
                                       start_offset=value.offset, duration_limit=value.request.duration)
                     self.preview.set_audio_enabled(self._audio_after_seek)
-                    self.message.configure(text='Просмотр архива · «Из кадра» ставит начало и конец фрагмента. Сохранение — отдельной кнопкой.',
+                    self.message.configure(text='Просмотр архива · «Из кадра» ставит начало и конец фрагмента. «Скачать» добавляет фрагмент в очередь.',
                                            text_color=self.c['text_secondary'])
                 elif kind == 'preview_error' and key == self.controller._preview_generation:
                     self._loading = False
@@ -694,18 +682,6 @@ class ArchivePanel(ctk.CTkFrame):
                     self.preview.clear('Архив не подключён')
                     self.clock.configure(text='Нет кадров')
                     self.message.configure(text=value, text_color=self.c['yellow'])
-                elif kind in {'saved', 'canceled', 'download_error'}:
-                    self._busy = False
-                    self.save_btn.configure(state='normal')
-                    self.cancel_btn.configure(state='disabled')
-                    if kind == 'saved':
-                        self._saved_path = value
-                        self.progress_bar.set(1)
-                        self.job_label.configure(text='Готово · фрагмент сохранён в папку записей', text_color=self.c['green'])
-                        self.open_btn.configure(state='normal')
-                    else:
-                        self.job_label.configure(text=value[:100], text_color=self.c['yellow'])
-                    self._validate_interval()
         except Empty:
             pass
         if dirty:
@@ -722,19 +698,7 @@ class ArchivePanel(ctk.CTkFrame):
             if (self._active and not self._loading and self.preview._stream is None
                     and self._play_request.end < datetime.now(MOSCOW)-timedelta(seconds=30)):
                 self._seek_to(self._play_request.end)
-        if self._busy:
-            progress = self.controller.progress
-            try:
-                fraction = float(progress.percent.rstrip('%')) / 100
-            except ValueError:
-                fraction = 0
-            self.progress_bar.set(fraction)
-            self.job_label.configure(text=f'{progress.stage} · {progress.percent}', text_color=self.c['text_secondary'])
         self._poll_id = self.after(150, self._poll)
-
-    def _reveal(self):
-        if self._saved_path and Path(self._saved_path).exists():
-            subprocess.Popen(['open', '-R', self._saved_path])
 
     def prepare_playback(self, provider, channel, point):
         """Set a QR result as the next archive position before activation."""
@@ -776,4 +740,3 @@ class ArchivePanel(ctk.CTkFrame):
             self.after_cancel(self._resize_id)
             self._resize_id = None
         self.preview.stop()
-        self.controller.cancel()

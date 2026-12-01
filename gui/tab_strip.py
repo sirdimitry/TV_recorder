@@ -22,6 +22,8 @@ class TabStrip(ctk.CTkFrame):
         self._colors = c
         self._command = command
         self._buttons = {}
+        self._flashing = set()
+        self._flash_timers = {}
         self._active = tabs[0][0] if tabs else None
 
         for column in range(len(tabs)):
@@ -52,10 +54,28 @@ class TabStrip(ctk.CTkFrame):
         if self._command:
             self._command(key)
 
+    def set_label(self, key: str, label: str):
+        button, _ = self._buttons[key]
+        if button.cget('text') != label:
+            button.configure(text=label)
+
+    def flash(self, key: str):
+        if key in self._flash_timers:
+            self.after_cancel(self._flash_timers[key])
+        self._flashing.add(key)
+        self._refresh()
+
+        def reset():
+            self._flash_timers.pop(key)
+            self._flashing.discard(key)
+            self._refresh()
+
+        self._flash_timers[key] = self.after(500, reset)
+
     def _refresh(self):
         c = self._colors
         for key, (btn, icon) in self._buttons.items():
-            active = key == self._active
+            active = key == self._active or key in self._flashing
             text_color = c['accent_text'] if active else c['text_secondary']
             btn.configure(
                 fg_color=c['accent'] if active else 'transparent',
