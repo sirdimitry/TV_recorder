@@ -352,7 +352,8 @@ class QRSearchPanel(ctk.CTkFrame):
                     self.status.configure(text=value)
         except Empty:
             pass
-        self.poll_id = self.after(150, self._poll)
+        finally:
+            self.poll_id = self.after(150, self._poll)
 
     def _match(self, match):
         key = (match.text, match.start)
@@ -380,7 +381,10 @@ class QRSearchPanel(ctk.CTkFrame):
         match = self._selected()
         self.open_button.configure(text='Сохранить фрагмент' if self.scanned_file else 'Открыть в архиве')
         if match is None or isinstance(match, str):
-            self.image.configure(image=None, text='Выбери строку для просмотра кадра' if match is None
+            # CTkLabel ignores None when updating the Tk image. Clear the
+            # displayed image explicitly before replacing the placeholder text.
+            self.image.configure(image='')
+            self.image.configure(text='Выбери строку для просмотра кадра' if match is None
                                  else 'Интервал не проверен')
             self.detail_text.configure(text=match or '')
             self.copy_button.configure(state='disabled')

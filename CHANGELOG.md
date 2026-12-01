@@ -1,3 +1,11 @@
+## 1.1.56 — 2026-12-01
+
+- Fix a QR preview error when starting another search or selecting a row without an image.
+
+## [1.1.57] - 2026-12-01
+
+- See the accompanying Git commit message for details.
+
 ## 1.1.55 — 2026-12-01
 
 - Search local video files for QR codes and show their positions in the file.
