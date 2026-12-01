@@ -1,6 +1,8 @@
 """Sample archive or live video in memory and group repeated QR detections."""
 import asyncio
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +20,8 @@ from core.archive_controller import session_for
 from core.tv_archive import ArchiveRequest, BASE_URL, DEFAULT_UA, MOSCOW
 from core.media_probe import probe_media
 from utils.logger import logger
+
+LOCAL_QR_WORKERS = 4
 
 SAMPLE_RATE = 2
 WIDTH, HEIGHT = 960, 540
@@ -83,7 +87,7 @@ class QRDecoder:
         return values
 
 
-async def frames(url, headers, *, offset=0, duration=None, live=False):
+async def frames(url, headers, *, offset=0, duration=None, live=False, hardware=False):
     """Read fixed-size luma frames. No media file is written."""
     network = url.startswith(('http://', 'https://'))
     cmd = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror']
@@ -97,12 +101,17 @@ async def frames(url, headers, *, offset=0, duration=None, live=False):
         cmd += ['-re']
     if duration is not None:
         cmd += ['-t', str(offset + duration + .25)]
+    if hardware:
+        cmd += ['-hwaccel', 'videotoolbox', '-hwaccel_output_format', 'videotoolbox_vld']
     cmd += ['-i', url, '-map', '0:v:0', '-an', '-sn', '-dn']
     filters = []
     if duration is not None:
         filters += [f'trim=start={offset}:end={offset + duration}', 'setpts=PTS-STARTPTS']
         cmd += ['-frames:v', str(math.ceil(duration * SAMPLE_RATE))]
-    filters += [f'fps={SAMPLE_RATE}:start_time=0', f'scale={WIDTH}:{HEIGHT}', 'format=gray']
+    filters += [f'fps={SAMPLE_RATE}:start_time=0']
+    if hardware:
+        filters += ['hwdownload', 'format=nv12']
+    filters += [f'scale={WIDTH}:{HEIGHT}', 'format=gray']
     cmd += ['-vf', ','.join(filters), '-threads', '1', '-f', 'rawvideo', 'pipe:1']
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
@@ -129,6 +138,26 @@ async def frames(url, headers, *, offset=0, duration=None, live=False):
             await proc.communicate()
 
 
+async def local_frames(path, duration, hardware):
+    emitted = 0
+    if hardware:
+        try:
+            async with aclosing(frames(path, {}, duration=duration, hardware=True)) as stream:
+                async for image in stream:
+                    emitted += 1
+                    yield image
+            if emitted >= max(1, math.ceil(duration * SAMPLE_RATE) - 1):
+                return
+        except RuntimeError as error:
+            logger.info('Поиск QR: VideoToolbox недоступен для файла, переход на CPU: %s', error)
+    async with aclosing(frames(path, {}, duration=duration)) as stream:
+        index = 0
+        async for image in stream:
+            if index >= emitted:
+                yield image
+            index += 1
+
+
 class QRScanner:
     def __init__(self, regions, target, events):
         self.regions = regions
@@ -139,6 +168,9 @@ class QRScanner:
 
     def detect(self, image, moment, limit):
         codes = self.decoder.read(image, self.regions)
+        self._record_detections(image, moment, limit, codes)
+
+    def _record_detections(self, image, moment, limit, codes):
         if self.target:
             codes.intersection_update({self.target})
         for text, match in tuple(self.active.items()):
@@ -175,16 +207,49 @@ class QRScanner:
         if count < math.ceil(duration * SAMPLE_RATE) - 1 or not count:
             raise RuntimeError('Поток оборвался до конца интервала.')
 
-    async def local_file(self, path):
+    async def local_file(self, path, *, hardware=False, workers=LOCAL_QR_WORKERS):
         probe = await asyncio.to_thread(probe_media, path)
         duration = probe.video_duration or probe.duration
         if not probe.has_video or not duration:
             raise RuntimeError(probe.error or 'Не удалось определить длительность видео.')
         end = timedelta(seconds=duration)
         self.events.put(('file_duration', end))
-        await self.scan(str(path), {}, start=timedelta(), end=end,
-                        progress=lambda moment: self.events.put(
-                            ('progress', (moment.total_seconds() / duration, moment))))
+        thread_state = threading.local()
+
+        def decode(image):
+            if not hasattr(thread_state, 'decoder'):
+                thread_state.decoder = QRDecoder()
+            return thread_state.decoder.read(image, self.regions)
+
+        loop = asyncio.get_running_loop()
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='qr-decode')
+        pending = []
+        count = 0
+
+        async def collect():
+            nonlocal count
+            for image, future in pending:
+                codes = await future
+                moment = count * SAMPLE_STEP
+                self._record_detections(image, moment, end, codes)
+                if count % (SAMPLE_RATE * 2) == 0:
+                    self.events.put(('progress', (moment.total_seconds() / duration, moment)))
+                count += 1
+            pending.clear()
+
+        try:
+            async with aclosing(local_frames(str(path), duration, hardware)) as stream:
+                async for image in stream:
+                    pending.append((image, loop.run_in_executor(pool, decode, image)))
+                    if len(pending) >= workers:
+                        await collect()
+            await collect()
+        finally:
+            for _, future in pending:
+                future.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+        if count < max(1, math.ceil(duration * SAMPLE_RATE) - 1):
+            raise RuntimeError('Поток оборвался до конца интервала.')
         self.events.put(('progress', (1, end)))
 
     async def _probe_archive(self, request):

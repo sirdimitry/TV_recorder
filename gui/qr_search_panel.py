@@ -1,5 +1,6 @@
 """One workspace for selecting a channel, scanning video and reviewing QR hits."""
 import asyncio
+import sys
 import threading
 import tkinter as tk
 from datetime import datetime, timedelta
@@ -10,11 +11,11 @@ from tkinter import filedialog, ttk
 from urllib.parse import urlsplit
 
 import customtkinter as ctk
-from PIL import Image
+from PIL import Image, ImageOps
 
 from core.archive_catalog import normalized
 from core.archive_controller import parse_archive_interval
-from core.qr_search import QRScanner, clip_bounds, export_clip
+from core.qr_search import QRDecoder, QRScanner, clip_bounds, export_clip
 from core.recorder import Recorder
 from core.tv_archive import MOSCOW
 from gui.archive_panel import PROVIDERS, STAMP
@@ -105,8 +106,16 @@ class QRSearchPanel(ctk.CTkFrame):
         self.date_hint = self._label(inputs, 'ДД.ММ.ГГГГ ЧЧ:ММ[:СС]', font=ctk.CTkFont(size=11))
         self.date_hint.grid(row=3, column=0, columnspan=2, sticky='w')
         self._label(inputs, 'Текст QR').grid(row=4, column=0, sticky='w', padx=(0, 12))
-        self.target = self._entry(inputs, placeholder_text='Оставь пустым для поиска всех QR')
-        self.target.grid(row=4, column=1, sticky='ew')
+        target_row = ctk.CTkFrame(inputs, fg_color='transparent')
+        target_row.grid(row=4, column=1, sticky='ew')
+        self.target = self._entry(target_row, placeholder_text='Оставь пустым для поиска всех QR')
+        self.target.pack(side='left', fill='x', expand=True)
+        self._button(target_row, 'Вставить скриншот', self._paste_qr, width=128).pack(side='left', padx=4)
+        self._button(target_row, 'Открыть…', self._open_qr_image, width=78).pack(side='left')
+        self.use_videotoolbox = tk.BooleanVar(value=False)
+        self.hardware_option = ctk.CTkCheckBox(inputs, text='Аппаратное декодирование (VideoToolbox)',
+                                                variable=self.use_videotoolbox)
+
 
         zones = ctk.CTkFrame(form, fg_color=c['bg_primary'])
         zones.grid(row=0, column=1, sticky='nsew', padx=(0, 12), pady=10)
@@ -171,6 +180,45 @@ class QRSearchPanel(ctk.CTkFrame):
         self.copy_button.pack(side='left', padx=3)
         self.refresh_channels()
 
+    def _paste_qr(self):
+        try:
+            if sys.platform == 'darwin':
+                from AppKit import NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeTIFF
+                board = NSPasteboard.generalPasteboard()
+                data = board.dataForType_(NSPasteboardTypePNG) or board.dataForType_(NSPasteboardTypeTIFF)
+                image = Image.open(BytesIO(bytes(data))) if data is not None else None
+            else:
+                from PIL import ImageGrab
+                image = ImageGrab.grabclipboard()
+            if isinstance(image, Image.Image):
+                with image:
+                    self._read_qr_image(image)
+            else:
+                self.status.configure(text='В буфере обмена нет изображения. Скопируй скриншот или открой файл.')
+        except (ImportError, OSError, ValueError):
+            self.status.configure(text='Не удалось прочитать изображение из буфера обмена.')
+
+    def _open_qr_image(self):
+        path = filedialog.askopenfilename(parent=self.winfo_toplevel(), title='Открыть скриншот QR',
+                                          filetypes=[('Изображения', '*.png *.jpg *.jpeg *.tif *.tiff *.webp'),
+                                                     ('Все файлы', '*')])
+        if path:
+            try:
+                with Image.open(path) as image:
+                    self._read_qr_image(image)
+            except (OSError, ValueError):
+                self.status.configure(text='Не удалось открыть изображение.')
+
+    def _read_qr_image(self, image):
+        codes = QRDecoder().read(ImageOps.exif_transpose(image).convert('L'), ())
+        if len(codes) != 1:
+            self.status.configure(text='На скриншоте несколько QR. Обрежь его до одного кода.'
+                                       if codes else 'QR не прочитан. Попробуй более чёткий скриншот.')
+            return
+        self.target.delete(0, 'end')
+        self.target.insert(0, codes.pop())
+        self.status.configure(text='QR считан со скриншота. Нажми «Найти QR».')
+
     def _choose_file(self):
         path = filedialog.askopenfilename(parent=self.winfo_toplevel(), title='Выбрать видео',
                                           filetypes=[('Видео', '*.mp4 *.mov *.mkv *.ts *.m4v *.webm *.avi'),
@@ -191,9 +239,12 @@ class QRSearchPanel(ctk.CTkFrame):
             self.channel_label.configure(text='Файл')
             self.channel_row.grid_remove()
             self.file_row.grid(row=1, column=1, sticky='ew', pady=4)
+            if sys.platform == 'darwin':
+                self.hardware_option.grid(row=5, column=1, sticky='w', pady=(6, 0))
         else:
             self.channel_label.configure(text='Канал')
             self.file_row.grid_remove()
+            self.hardware_option.grid_forget()
             self.channel_row.grid(row=1, column=1, sticky='ew', pady=4)
         self.refresh_channels()
 
@@ -248,6 +299,7 @@ class QRSearchPanel(ctk.CTkFrame):
         local = self.source.get() == LOCAL
         live = self.source.get() == LIVE
         path = self.local_path if local else None
+        hardware = local and sys.platform == 'darwin' and self.use_videotoolbox.get()
         if local and (path is None or not path.is_file()):
             self.status.configure(text='Выбери видео с диска.')
             return
@@ -283,7 +335,7 @@ class QRSearchPanel(ctk.CTkFrame):
         async def scan():
             scanner = QRScanner(regions, target, self.events)
             if local:
-                await scanner.local_file(path)
+                await scanner.local_file(path, hardware=hardware)
             elif live:
                 await scanner.scan(channel['url'], Recorder.channel_headers(channel),
                                    progress=lambda moment: self.events.put(

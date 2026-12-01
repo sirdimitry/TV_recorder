@@ -1,10 +1,12 @@
+## 1.1.58 — 2026-12-01
+
+- Paste or open a QR screenshot to fill the exact-match filter.
+- Recognize QR codes in local files in parallel, with optional VideoToolbox decoding on macOS.
+
 ## 1.1.57 — 2026-12-01
 
 - Retry transient archive export requests without re-fetching already downloaded segments.
 
-## [1.1.58] - 2026-12-01
-
-- See the accompanying Git commit message for details.
 - Identify the failed segment when an archive export cannot continue.
 
 ## 1.1.56 — 2026-12-01
