@@ -15,7 +15,9 @@ import truststore
 
 from core.recorder import Recorder
 from core.storage import Storage
-from core.tv_archive import ArchivePlan, ArchiveSession, ArchiveSourceError, ArchiveUnavailable, MOSCOW, Segment, _check_cancel
+from core.tv_archive import (ARCHIVE_RETRY_DELAYS, ArchivePlan, ArchiveSession, ArchiveSourceError,
+                             ArchiveUnavailable, MOSCOW, Segment, _archive_retry_wait, _check_cancel,
+                             _retryable_archive_error)
 from utils.config import Config
 
 CATALOG_URL = 'https://raw.githubusercontent.com/CrocoUser/zabava-project/main/zabava-full.m3u'
@@ -191,29 +193,35 @@ class StreamArchiveSession(ArchiveSession):
     async def _read(self, url, *, limit=2_000_000, media=False, headers=None, progress=None, prefix=False):
         parts = urlsplit(url)
         validate_stream_url(urlunsplit(parts._replace(path='/playlist.m3u8')))
-        _check_cancel(progress)
-        try:
-            request_headers = {**self.headers, **({'Range': 'bytes=0-563'} if prefix else {})}
-            async with self.client.stream('GET', url, headers=request_headers) as response:
-                if response.status_code in {404, 410}:
-                    raise ArchiveUnavailable('Этот интервал недоступен или уже удалён из архива.')
-                if response.status_code in {401, 403}:
-                    raise ArchiveSourceError('Источник отказал в подключении. Проверьте адрес и User-Agent потока.')
-                response.raise_for_status()
-                body = bytearray()
-                async for chunk in response.aiter_bytes():
-                    _check_cancel(progress)
-                    if prefix:
-                        body.extend(chunk[:max(0, 564-len(body))])
-                        if len(body) >= 564:
-                            break
-                        continue
-                    body.extend(chunk)
-                    if len(body) > limit:
-                        raise ArchiveSourceError('Источник вернул слишком большой фрагмент.')
-                return bytes(body), response.encoding or 'utf-8'
-        except httpx.HTTPError as error:
-            raise ArchiveSourceError('Не удалось связаться с потоком. Попробуйте другое время или повторите подключение.') from error
+        delays = ARCHIVE_RETRY_DELAYS if progress is not None else ()
+        for attempt in range(len(delays) + 1):
+            _check_cancel(progress)
+            try:
+                request_headers = {**self.headers, **({'Range': 'bytes=0-563'} if prefix else {})}
+                async with self.client.stream('GET', url, headers=request_headers) as response:
+                    if response.status_code in {404, 410}:
+                        raise ArchiveUnavailable('Этот интервал недоступен или уже удалён из архива.')
+                    if response.status_code in {401, 403}:
+                        raise ArchiveSourceError('Источник отказал в подключении. Проверьте адрес и User-Agent потока.')
+                    response.raise_for_status()
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        _check_cancel(progress)
+                        if prefix:
+                            body.extend(chunk[:max(0, 564-len(body))])
+                            if len(body) >= 564:
+                                break
+                            continue
+                        body.extend(chunk)
+                        if len(body) > limit:
+                            raise ArchiveSourceError('Источник вернул слишком большой фрагмент.')
+                    return bytes(body), response.encoding or 'utf-8'
+            except httpx.HTTPError as error:
+                if attempt == len(delays) or not _retryable_archive_error(error):
+                    raise ArchiveSourceError(
+                        'Не удалось связаться с потоком. Попробуйте другое время или повторите подключение.'
+                    ) from error
+                await _archive_retry_wait(delays[attempt], progress)
 
     async def probe(self, request, progress=None, *, quick=False):
         if not 0 < request.duration <= 4 * 3600 or request.end > datetime.now(MOSCOW):

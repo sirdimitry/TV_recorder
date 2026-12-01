@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from core.archive_media import ArchiveProgress
 from core.archive_controller import build_interval_request, session_for
 from core.stream_archive import (StreamArchiveChannel, StreamArchiveSession, parse_catalog,
                                  parse_timed_playlist, vod_url)
@@ -33,6 +34,28 @@ def playlist(start=START-timedelta(seconds=2), *, live=False):
 
 
 class StreamArchiveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_download_retries_the_same_failed_request(self):
+        calls = []
+        def respond(request):
+            calls.append(request.url)
+            if len(calls) == 1:
+                raise httpx.ConnectError('interrupted', request=request)
+            if len(calls) == 2:
+                return httpx.Response(503)
+            return httpx.Response(200, content=b'segment')
+        async with StreamArchiveSession(CHANNEL, transport=httpx.MockTransport(respond)) as session:
+            with patch('core.stream_archive.ARCHIVE_RETRY_DELAYS', (0, 0)):
+                data, _ = await session._read(URL, progress=ArchiveProgress())
+        self.assertEqual(data, b'segment')
+        self.assertEqual(calls, [httpx.URL(URL)] * 3)
+
+    async def test_download_does_not_retry_missing_media(self):
+        respond = Mock(return_value=httpx.Response(404))
+        async with StreamArchiveSession(CHANNEL, transport=httpx.MockTransport(respond)) as session:
+            with self.assertRaises(ArchiveUnavailable):
+                await session._read(URL, progress=ArchiveProgress())
+        respond.assert_called_once()
+
     def test_catalog_includes_all_regions_and_time_shifts(self):
         channels = parse_catalog((Path(__file__).resolve().parents[1]/'data/zabava-full.m3u').read_text())
         self.assertGreater(len(channels), 2500)

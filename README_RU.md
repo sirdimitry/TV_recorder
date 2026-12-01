@@ -219,9 +219,9 @@ MP4** из пригодных частей, без ручного нажатия
 
 ## Установка приложения
 
-**Версия 1.1.56 доступна в виде готового DMG для Mac с Apple Silicon.**
-Скачайте [TV Recorder 1.1.56 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.1.56/TV_Recorder_v1.1.56_Apple_Silicon.dmg)
-или откройте [описание релиза и контрольную сумму SHA-256](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.1.56).
+**Версия 1.1.57 доступна в виде готового DMG для Mac с Apple Silicon.**
+Скачайте [TV Recorder 1.1.57 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.1.57/TV_Recorder_v1.1.57_Apple_Silicon.dmg)
+или откройте [описание релиза и контрольную сумму SHA-256](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.1.57).
 
 Скачайте [последний готовый DMG](https://github.com/sirdimitry/TV_recorder/releases/latest) с GitHub, откройте его и перетащите **TV Recorder** в **Applications**.
 На [странице последнего релиза](https://github.com/sirdimitry/TV_recorder/releases/latest) указана актуальная версия и доступен установщик. Приложение
@@ -231,6 +231,8 @@ MP4** из пригодных частей, без ручного нажатия
 Для резервного захвата экрана выдайте разрешение в **Системные настройки →
 Конфиденциальность и безопасность → Запись экрана и системного аудио**. Для
 записи звука также требуется loopback-устройство, например BlackHole.
+
+При экспорте архива временный сетевой сбой повторяет только затронутый запрос. Если лимит повторов исчерпан при скачивании видео, ошибка указывает номер фрагмента.
 
 ## Запись телеканалов по расписанию
 

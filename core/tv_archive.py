@@ -164,6 +164,23 @@ def parse_playlist(text: str, manifest_url: str, needed: float) -> tuple[Segment
     raise ArchiveUnavailable("Архив не покрывает весь запрошенный интервал.")
 
 
+ARCHIVE_RETRY_DELAYS = (.4, 1, 2, 4)
+
+
+def _retryable_archive_error(error):
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in {408, 425, 429, 500, 502, 503, 504}
+    return isinstance(error, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError))
+
+
+async def _archive_retry_wait(delay, progress):
+    deadline = asyncio.get_running_loop().time() + delay
+    while (remaining := deadline - asyncio.get_running_loop().time()) > 0:
+        _check_cancel(progress)
+        await asyncio.sleep(min(.25, remaining))
+    _check_cancel(progress)
+
+
 class _ArchiveTransport(httpx.AsyncBaseTransport):
     """Try all checked IPs, retaining the hostname for Host and TLS verification.
 
@@ -232,7 +249,8 @@ class ArchiveSession:
         return dates
 
     async def _read(self, url, *, limit=2_000_000, media=False, headers=None, progress=None):
-        for attempt in range(2):
+        delays = ARCHIVE_RETRY_DELAYS if progress is not None else ARCHIVE_RETRY_DELAYS[:1]
+        for attempt in range(len(delays) + 1):
             task = asyncio.create_task(self._read_once(url, limit=limit, media=media, headers=headers, progress=progress))
             try:
                 while not task.done():
@@ -240,9 +258,9 @@ class ArchiveSession:
                     await asyncio.wait({task}, timeout=.25)
                 return await task
             except httpx.HTTPError as exc:
-                if attempt:
+                if attempt == len(delays) or not _retryable_archive_error(exc):
                     raise ArchiveSourceError("Не удалось связаться с архивом Онтайм. Попробуйте позже.") from exc
-                await asyncio.sleep(.3)
+                await _archive_retry_wait(delays[attempt], progress)
             finally:
                 if not task.done():
                     task.cancel()
@@ -342,7 +360,12 @@ class ArchiveSession:
                         return plan.cached[index]
                     return await self._segment(plan.segments[index], headers, progress)
                 chunks = await asyncio.gather(*(read(index) for index in indices), return_exceptions=True)
-                for chunk in chunks:
+                for index, chunk in zip(indices, chunks):
+                    if isinstance(chunk, ArchiveSourceError):
+                        logger.warning("Архив: фрагмент %s/%s, %s, %s",
+                                       index + 1, len(plan.segments), urlsplit(plan.segments[index].url).hostname,
+                                       type(chunk.__cause__ or chunk).__name__)
+                        raise ArchiveSourceError(f"Фрагмент {index + 1}/{len(plan.segments)}: {chunk}") from chunk
                     if isinstance(chunk, BaseException):
                         raise chunk
                 for index, chunk in zip(indices, chunks):
