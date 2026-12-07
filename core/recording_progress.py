@@ -30,6 +30,8 @@ class RecordingProgress:
     def feed(self, line, now=None):
         now = time.monotonic() if now is None else now
         key, separator, value = line.strip().partition('=')
+        if key in ('frame', 'speed', 'bitrate') and separator and hasattr(self.task, 'ffmpeg_metrics'):
+            self.task.ffmpeg_metrics[key] = value.strip()
         if not separator or key not in ('out_time_us', 'total_size'):
             return
         try:
@@ -49,6 +51,7 @@ class RecordingProgress:
             else:
                 self.last_bytes = value
                 self.task.recorded_bytes = value
+                self.task.last_output_growth = datetime.now().astimezone().isoformat(timespec="milliseconds")
             self.last_progress = now
             if not self.has_progress or self.reconnecting:
                 return

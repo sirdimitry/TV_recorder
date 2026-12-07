@@ -1,4 +1,6 @@
 # core/recorder.py
+import os
+import shutil
 import signal
 import subprocess
 import threading
@@ -8,7 +10,9 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Callable, Dict
+from core import recording_diagnostics as diagnostics
 from core import recording_progress as progress_policy
+from core.recording_history import now_iso
 from core.recording_progress import RecordingProgress
 from core.monitor_profile import MODES, monitor_profile
 from core.sleep_inhibitor import SleepInhibitor
@@ -57,6 +61,7 @@ class Recorder:
     def __init__(self, history=None, auto_join=True):
         self.auto_join = auto_join
         self.history = history
+        self.network_status = None
         self.history_error_callback = None
         self.power_error_callback = None
         self._sleep_guard = SleepInhibitor(on_error=self._power_notice)
@@ -80,9 +85,7 @@ class Recorder:
         if self.power_error_callback and not self._closing:
             self.power_error_callback(message)
 
-    def _history_event(self, task, event, detail=None, *, state=None):
-        if self.history is None:
-            return
+    def _diagnostic_snapshot(self, task, state=None):
         from core.recording_history import safe_error
         if state is None:
             state = ('paused' if task.is_paused else 'recording' if task.is_recording else
@@ -98,7 +101,7 @@ class Recorder:
             saved = [part.get('duration') for part in parts if part.get('duration') is not None]
             actual = sum(saved) if saved else None
             missing = None
-        snapshot = dict(task_id=task.task_id, name=safe_error(task.channel_name), source=task.source,
+        return dict(task_id=task.task_id, name=safe_error(task.channel_name), source=task.source,
                         state=state, started_at=task.started_at.isoformat() if task.started_at else None,
                         finished_at=task.finished_at.isoformat() if task.finished_at else None,
                         output_path=task.output_path, capture_path=str(task.capture_path) if task.capture_path else None,
@@ -107,7 +110,102 @@ class Recorder:
                         expected_seconds=expected, actual_seconds=actual,
                         missing_seconds=missing, expected_audio=task.expected_audio,
                         retries=task.retry_count, pauses=task.pause_count, parts=parts,
-                        error=safe_error(task.error_message), merged_path=task.merged_path)
+                        error=safe_error(task.error_message), merged_path=task.merged_path,
+                        created_at=task.created_at, channel_id=task.channel_id,
+                        endpoint=diagnostics.source_info(task.stream_url),
+                        process=dict(task.diagnostic_process or {'part_id': task.part_id, 'session_id': task.task_id}), counts=dict(task.diagnostic_counters),
+                        wall_seconds=(max(0, (task.stop_timestamp or time.time())-task.start_time)
+                                      if active and task.start_time else
+                                      max(0, task.finished_at.timestamp()-task.start_time)
+                                      if task.finished_at and task.start_time else None),
+                        active_seconds=(max(0, (task.pause_time if task.is_paused else
+                                      task.stop_timestamp or (task.finished_at.timestamp()
+                                      if not active and task.finished_at else time.time()))
+                                      -task.start_time-task.total_paused_duration)
+                                      if task.start_time else None),
+                        current_media_seconds=task.media_seconds if task.is_recording else None,
+                        current_bytes=task.recorded_bytes if task.is_recording else None,
+                        media_metrics=dict(task.ffmpeg_metrics), preview_active=task.snapshot_stream is not None,
+                        last_output_growth=getattr(task, 'last_output_growth', None),
+                        last_source_data=None, missing_is_estimate=bool(missing is not None),
+                        diagnostic_system=diagnostics.system_info())
+
+    def diagnostic_record(self, task_id):
+        record = self.history.read(task_id) if self.history else None
+        with self._lock:
+            task = self.tasks.get(task_id)
+        if task is None:
+            return record
+        if not (task.is_recording or task.recovering or task.is_paused) and task.result_status:
+            state = task.result_status
+        elif task.phase in ('connecting', 'recording', 'reconnecting', 'paused', 'retrying'):
+            state = task.phase
+        else:
+            state = 'finalizing'
+        return {'session': self._diagnostic_snapshot(task, state),
+                'events': record.get('events', []) if record else []}
+
+    def _diagnostic_event(self, task, event, detail=None, context=None):
+        if self.history is None:
+            return
+        try:
+            self.history.append_event(task.task_id, event, detail,
+                                      context or {'task_id': task.task_id, 'process': task.diagnostic_process})
+        except Exception:
+            logger.exception('Не удалось сохранить событие диагностики')
+
+    def _network_diagnostic(self, task, reason):
+        if not self.history:
+            return
+        scheme, host, port = diagnostics.endpoint(task.stream_url)
+        if not host or scheme not in ('http', 'https', 'rtsp'):
+            return
+        with self._lock:
+            now = time.monotonic()
+            if task.network_pending or (reason != 'start' and now-task.network_requested < 3):
+                return
+            task.network_pending = True
+            task.network_requested = now
+            context = {'task_id': task.task_id, 'process': dict(task.diagnostic_process)}
+            status = self.network_status
+
+        def sample():
+            try:
+                result = diagnostics.network_sample(host, port or {'https': 443, 'http': 80, 'rtsp': 554}[scheme])
+                self._diagnostic_event(task, 'network_sample', {'reason': reason, **result, 'application_network_check': status}, context)
+            finally:
+                task.network_pending = False
+
+        diagnostics.POOL.submit(sample)
+
+    def _process_started(self, task, command):
+        task.termination_initiator = None
+        task.ffmpeg_metrics = {}
+        task.diagnostic_progress_at = 0
+        task.diagnostic_had_progress = False
+        task.last_output_growth = None
+        task.last_media_at = None
+        binary = shutil.which(command[0]) or command[0]
+        task.diagnostic_process = {'part_id': task.part_id, 'session_id': task.task_id,
+                                   'pid': task.process.pid, 'path': os.path.realpath(binary),
+                                   'started_at': now_iso(), 'arguments': diagnostics.arguments(command),
+                                   'startup_timeout': progress_policy.STARTUP_TIMEOUT,
+                                   'stall_timeout': progress_policy.STALL_TIMEOUT,
+                                   'stop_grace': progress_policy.STOP_GRACE,
+                                   'app_retry_delays': list(progress_policy.RETRY_DELAYS)}
+        self._diagnostic_event(task, 'process_started', dict(task.diagnostic_process))
+        if self.history is not None:
+            context = {'task_id': task.task_id, 'process': dict(task.diagnostic_process)}
+            path = context['process']['path']
+            def report_build():
+                self._diagnostic_event(task, 'ffmpeg_build', diagnostics.ffmpeg_build(path), context)
+            diagnostics.POOL.submit(report_build)
+        self._network_diagnostic(task, 'start')
+
+    def _history_event(self, task, event, detail=None, *, state=None):
+        if self.history is None:
+            return
+        snapshot = self._diagnostic_snapshot(task, state)
         try:
             self.history.save(snapshot, event, detail)
         except Exception as error:
@@ -122,6 +220,12 @@ class Recorder:
 
     def _progress_changed(self, task):
         state = task.connection_state
+        if task.last_media_at and time.monotonic() - getattr(task, 'diagnostic_progress_at', 0) >= 30:
+            task.diagnostic_progress_at = time.monotonic()
+            self._diagnostic_event(task, 'media_progress', {'level': 'DEBUG',
+                'media_seconds': task.media_seconds, 'bytes': task.recorded_bytes,
+                'first_media_progress': not getattr(task, 'diagnostic_had_progress', False)})
+            task.diagnostic_had_progress = True
         if state != task.history_last_state:
             task.history_last_state = state
             self._history_event(task, 'connection_state', {'state': state}, state=state)
@@ -239,7 +343,12 @@ class Recorder:
                 task.stalled = True
                 task.connection_state = 'stalled'
                 task.phase = 'stopping'
-                self._history_event(task, 'stalled', state='reconnecting')
+                task.termination_initiator = 'watchdog'
+                monitor = task.progress_monitor
+                self._history_event(task, 'stalled', {
+                    'level': 'WARNING', 'without_progress_seconds': round(time.monotonic()-monitor.last_progress, 3),
+                    'timeout_seconds': progress_policy.STALL_TIMEOUT if monitor.has_progress else progress_policy.STARTUP_TIMEOUT,
+                    'reason': 'stall' if monitor.has_progress else 'startup'}, state='reconnecting')
                 logger.warning("Recorder: нет продвижения записи '%s', завершаем часть", task.channel_name)
                 self._terminate_task_process(task)
             self._notify_ui()
@@ -248,7 +357,7 @@ class Recorder:
             except subprocess.TimeoutExpired:
                 process.kill()
         def deadline():
-            self.stop_recording(task.task_id)
+            self.stop_recording(task.task_id, initiator='scheduler')
             try:
                 process.wait(timeout=progress_policy.STOP_GRACE)
             except subprocess.TimeoutExpired:
@@ -307,6 +416,7 @@ class Recorder:
                 task.part_started_wall = time.time()
                 task.part_ended_wall = None
                 task.part_number += 1
+                task.part_id = uuid.uuid4().hex
                 task.output_path = str(output)
                 task.capture_path, task.recovery_marker = capture, marker
                 task.duration_limit_seconds = remaining if '-t' in cmd else None
@@ -320,6 +430,7 @@ class Recorder:
                 task.connection_state = 'connecting'
                 task.phase = 'connecting'
             self._history_event(task, 'part_started', {'number': task.part_number}, state='connecting')
+            self._process_started(task, cmd)
             self._watch_task_disk(task)
             self._watch_task_progress(task)
             self._start_snapshot_stream(task)
@@ -382,7 +493,8 @@ class Recorder:
                        expect_audio: Optional[bool] = None,
                        expected_duration_seconds: Optional[float] = None,
                        prepared_stream_url: Optional[str] = None,
-                       scheduled_start: Optional[datetime] = None) -> str:
+                       scheduled_start: Optional[datetime] = None,
+                       channel_id: Optional[str] = None) -> str:
         with self._lock:
             if self._closing:
                 logger.warning(f"Recorder: запуск '{channel_name}' отклонён — приложение закрывается")
@@ -521,6 +633,7 @@ class Recorder:
             ]
 
         task = RecordingTask(task_id, channel_name, stream_url, str(output_file), source)
+        task.channel_id = channel_id
         task.on_complete = on_complete
         task.headers = headers_dict
         task.audio_url = audio_url
@@ -561,7 +674,9 @@ class Recorder:
             
             logger.info(f"Recorder: Начата запись '{channel_name}' → {output_file} (source: {source})")
             
+            self._history_event(task, 'session_created', state='connecting')
             self._history_event(task, 'started', state='connecting')
+            self._process_started(task, cmd)
             self._watch_task_disk(task)
             self._watch_task_progress(task)
             wait_thread = threading.Thread(target=self._wait_for_task, args=(task,), daemon=False)
@@ -741,7 +856,9 @@ class Recorder:
 
             logger.info(f"Recorder: Начата запись экрана '{channel_name}' → {output_file} (source: {source})")
 
+            self._history_event(task, 'session_created', state='connecting')
             self._history_event(task, 'started', state='connecting')
+            self._process_started(task, cmd)
             self._watch_task_disk(task)
             self._watch_task_progress(task)
             wait_thread = threading.Thread(target=self._wait_for_task, args=(task,), daemon=False)
@@ -861,7 +978,7 @@ class Recorder:
         else:
             task.process.terminate()
 
-    def stop_recording(self, task_id: str):
+    def stop_recording(self, task_id: str, *, initiator="user"):
         with self._lock:
             task = self.tasks.get(task_id)
 
@@ -872,6 +989,7 @@ class Recorder:
             task.retry_cancel.set()
             self._history_event(task, 'stop_requested')
         if task and task.process and task.is_recording and task.process.poll() is None:
+            task.termination_initiator = task.termination_initiator or initiator
             logger.info(f"Recorder: Остановка записи '{task.channel_name}' (task: {task_id})")
             task.final_duration = task.get_elapsed_time()
             task.stop_requested = True
@@ -889,7 +1007,7 @@ class Recorder:
                 self._stop_timers.pop(task_id, None)
                 if self._closing:
                     return
-            self.stop_recording(task_id)
+            self.stop_recording(task_id, initiator='scheduler')
 
         timer = threading.Timer(max(0.0, delay_seconds), stop_from_timer)
         timer.daemon = True
@@ -919,6 +1037,7 @@ class Recorder:
                     if not task.pause_pending:
                         task.pause_count += 1
                     task.pause_pending = True
+                    task.termination_initiator = 'user_pause'
                     task.connection_state = 'paused'
                     task.phase = 'paused'
                     self._history_event(task, 'paused', state='paused')
@@ -980,7 +1099,8 @@ class Recorder:
         try:
             while True:
                 self._finish_task(task, notify=False)
-                task.parts.append({'path': task.output_path, 'status': task.result_status,
+                task.parts.append({'part_id': task.part_id, 'session_id': task.task_id,
+                                   'process': dict(task.diagnostic_process), 'path': task.output_path, 'status': task.result_status,
                                    'stalled': task.stalled, 'error': task.error_message,
                                    'paused': task.pause_pending,
                                    'started_at': datetime.fromtimestamp(task.part_started_wall).isoformat() if task.part_started_wall else None,
@@ -1011,7 +1131,8 @@ class Recorder:
                 task.retry_count += 1
                 task.connection_state = 'retrying'
                 task.phase = 'retrying'
-                self._history_event(task, 'retry_scheduled', {'attempt': task.retry_count, 'delay': delay}, state='retrying')
+                self._history_event(task, 'retry_scheduled', {'attempt': task.retry_count, 'delay': delay, 'reason': task.error_message,
+                                                               'internet_check_used': False}, state='retrying')
                 task.result_status = task.success = None
                 self._notify_ui()
                 if task.deadline is not None:
@@ -1103,13 +1224,30 @@ class Recorder:
         # Читаем поток непрерывно, но держим только последние строки для
         # диагностики ошибки. stdout ffmpeg для записи не используется.
         stderr_tail = deque(maxlen=200)
+        process = task.process
+        context = {'task_id': task.task_id, 'process': dict(task.diagnostic_process)}
+        last_line = None
 
         def drain_stderr():
+            nonlocal last_line
             try:
-                for line in task.process.stderr:
+                for line in process.stderr:
                     stderr_tail.append(line)
+                    if process is not task.process:
+                        continue
                     if task.progress_monitor and b'Will reconnect' in line:
                         task.progress_monitor.notice_reconnect()
+                    raw = line.decode(errors='replace').strip()
+                    message = diagnostics.redact(raw)[:1500]
+                    if not message or message == last_line:
+                        continue
+                    last_line = message
+                    level, kind = diagnostics.classify(raw)
+                    key = 'ffmpeg_reconnects' if kind == 'ffmpeg_reconnect' else 'errors'
+                    task.diagnostic_counters[key] += 1
+                    self._diagnostic_event(task, kind, {'level': level, 'message': message}, context)
+                    if kind != 'ffmpeg_error':
+                        self._network_diagnostic(task, kind)
             except (OSError, ValueError):
                 pass
 
@@ -1126,7 +1264,14 @@ class Recorder:
             close = getattr(pipe, 'close', None)
             if callable(close):
                 close()
-        returncode = task.process.returncode
+        returncode = process.returncode
+        task.diagnostic_process.update(ended_at=now_iso(), exit_code=returncode,
+                                       signal=-returncode if returncode is not None and returncode < 0 else None,
+                                       initiator=task.termination_initiator or (
+                                           'unknown_signal' if returncode is not None and returncode < 0 else 'ffmpeg'),
+                                       media_seconds=task.media_seconds, output_bytes=task.recorded_bytes,
+                                       metrics=dict(task.ffmpeg_metrics))
+        self._diagnostic_event(task, 'process_exited', dict(task.diagnostic_process))
         if not (task.is_live and task.pause_pending):
             self._leave_paused_state(task, resume_process=False)
         
@@ -1164,7 +1309,11 @@ class Recorder:
                         bool(task.audio_url) or (task.is_screen_capture and task.screen_capture_has_audio))
         task.phase = 'checking'
         self._notify_ui()
+        self._diagnostic_event(task, 'ffprobe_started')
         result_status, probe = classify_media(output_file, process_ok, expect_audio=expect_audio)
+        self._diagnostic_event(task, 'ffprobe_result', {
+            'status': result_status, 'duration': probe.duration, 'video': probe.has_video,
+            'audio': probe.has_audio, 'error': diagnostics.redact(probe.error)})
         expected = None
         if (task.is_live or task.is_screen_capture) and task.part_started_wall:
             end = min(task.part_ended_wall, task.pause_time) if task.pause_pending else task.part_ended_wall
@@ -1214,7 +1363,7 @@ class Recorder:
             logger.warning(f"Recorder: Частичная запись '{task.channel_name}': {task.error_message}")
         else:
             stderr = b''.join(stderr_tail)
-            err_msg = stderr.decode('utf-8', errors='ignore')[-500:] if stderr else ""
+            err_msg = diagnostics.redact(stderr.decode('utf-8', errors='ignore'))[-500:] if stderr else ""
             err_msg = f"{'; '.join(assessment.reasons)}. {err_msg}".strip()
             task.error_message = (task.storage_error + ". " if task.storage_error else "") + err_msg
             logger.error(f"Recorder: Ошибка обработки '{task.channel_name}' (code {returncode}): {err_msg}")
@@ -1414,6 +1563,7 @@ class Recorder:
             task.stop_timestamp = task.stop_timestamp or time.time()
             task.retry_cancel.set()
             if task.is_recording or task.recovering:
+                task.termination_initiator = task.termination_initiator or 'application'
                 self._history_event(task, 'shutdown')
             if task.process and task.is_recording and task.process.poll() is None:
                 task.final_duration = task.get_elapsed_time()

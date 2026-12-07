@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import threading
 
+from core.recording_diagnostics import redact, sanitize
+
 from core.storage import Storage, StorageError
 
 ACTIVE_STATES = {'recording', 'paused', 'connecting', 'reconnecting', 'retrying', 'finalizing'}
@@ -15,7 +17,7 @@ def now_iso():
 
 
 def safe_error(value):
-    return re.sub(r'https?://\S+', '[адрес источника]', str(value or ''))[:1500]
+    return redact(value)[:1500]
 
 
 class RecordingHistory:
@@ -47,10 +49,41 @@ class RecordingHistory:
                 self._owners[task_id] = handle
             records = self.storage._load_json(path)
             record = records[0] if records else {'version': 1, 'events': []}
-            record['session'] = snapshot
+            record['session'] = sanitize(snapshot)
             record['updated_at'] = now_iso()
-            record['events'].append({'at': now_iso(), 'type': event, 'detail': detail or {}})
+            self._append(record, event, detail, snapshot)
             self.storage._save_json(path, [record])
+
+    @staticmethod
+    def _append(record, event, detail, snapshot):
+        part = snapshot.get('process') or {}
+        record['events'].append({'at': now_iso(), 'type': event,
+                                 'level': (detail or {}).get('level', 'INFO'),
+                                 'task_id': snapshot['task_id'], 'part_id': part.get('part_id'),
+                                 'pid': part.get('pid'), 'detail': sanitize(detail or {})})
+        # Keep the beginning and the recent tail. Session summaries and parts are separate.
+        if len(record['events']) > 750:
+            del record['events'][20:120]
+
+    def append_event(self, task_id, event, detail, context):
+        with self._lock:
+            path = self._path(task_id)
+            owner = None
+            try:
+                if task_id not in self._owners:
+                    if not path.is_file():
+                        return
+                    owner = path.with_suffix('.lock').open('a+')
+                    fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                record = self.read(task_id)
+                if record:
+                    self._append(record, event, detail, context)
+                    self.storage._save_json(path, [record])
+            except BlockingIOError:
+                return
+            finally:
+                if owner:
+                    owner.close()
 
     def release(self, task_id):
         with self._lock:
@@ -105,7 +138,7 @@ class RecordingHistory:
                     record['session']['state'] = 'interrupted'
                     record['session']['error'] = 'Приложение завершилось до окончания записи; доступны сохранённые части.'
                     record['updated_at'] = now_iso()
-                    record['events'].append({'at': now_iso(), 'type': 'interrupted', 'detail': {}})
+                    self._append(record, 'interrupted', {'level': 'WARNING'}, record['session'])
                     self.storage._save_json(path, [record])
                 finally:
                     handle.close()

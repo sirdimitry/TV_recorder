@@ -9,6 +9,7 @@ import json
 import sys
 import webbrowser
 from queue import Empty, Queue
+from datetime import datetime
 
 import customtkinter as ctk
 
@@ -706,7 +707,7 @@ class AppWindow:
         def start():
             try:
                 task_id = self.recorder.start_recording(
-                    name, channel['url'], output, source="manual",
+                    name, channel['url'], output, source="manual", channel_id=channel.get('id'),
                     on_complete=self._on_record_complete,
                     audio_url=channel.get('audio_url'),
                     extra_headers=self.recorder.channel_headers(channel),
@@ -1500,6 +1501,9 @@ class AppWindow:
         def refresh_status_bar():
             try:
                 vpn_active, internet_available = self._network_results.get_nowait()
+                self.recorder.network_status = {
+                    'internet_available': internet_available, 'vpn_indicator': vpn_active,
+                    'checked_at': datetime.now().astimezone().isoformat(timespec='milliseconds')}
                 self.status_bar.update_vpn_status(vpn_active)
                 now = time.monotonic()
                 receiving_download = any(

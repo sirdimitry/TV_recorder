@@ -3,6 +3,7 @@ import subprocess
 import threading
 import time
 from datetime import datetime
+from uuid import uuid4
 from typing import Optional, Callable
 from core.live_stream import LiveThumbnailStream
 from utils.timecode import format_clip_time
@@ -12,6 +13,15 @@ class RecordingTask:
     def __init__(self, task_id: str, channel_name: str, stream_url: str, 
                  output_path: str, source: str = "manual"):
         self.task_id = task_id
+        self.created_at = datetime.now().astimezone().isoformat(timespec='milliseconds')
+        self.channel_id = None
+        self.part_id = uuid4().hex
+        self.diagnostic_process = {}
+        self.diagnostic_counters = {'ffmpeg_reconnects': 0, 'errors': 0}
+        self.network_pending = False
+        self.network_requested = 0.0
+        self.termination_initiator = None
+        self.ffmpeg_metrics = {}
         self.channel_name = channel_name
         self.stream_url = stream_url
         self.output_path = output_path

@@ -375,6 +375,7 @@ class RecordingScheduler:
             scheduled_start=scheduled_start,
             is_live_channel=(source_type != 'link'),
             prepared_stream_url=prepared_url,
+            channel_id=target.get('id') if source_type == 'channel' else None,
             expect_audio=target.get('expect_audio', True) if source_type != 'link' else bool(audio_url),
             expected_duration_seconds=(
                 (deadline - window[0]).total_seconds() if source_type == 'channel' and window

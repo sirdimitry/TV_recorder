@@ -127,46 +127,14 @@ class RecordingPanel(ctk.CTkFrame):
                     label = (name+'\n'+date_label(session.get('started_at'))+' · '
                              +STATUS_LABELS.get(session.get('state'), session.get('state', '—')))
                     ctk.CTkButton(content, text=label, height=52, anchor='w',
-                                  command=lambda item=record: self._show_record(item, self._open_history)).pack(fill='x', pady=3)
+                                  command=lambda tid=session['task_id']: self._show_task_details(tid)).pack(fill='x', pady=3)
             if not self.recorder._closing:
                 self.after(0, apply)
         threading.Thread(target=read, daemon=True, name='RecordingHistoryRead').start()
 
-    def _show_record(self, record, back):
-        from gui.recording_history import format_record
-        self._view_generation += 1
-        self._view = 'details'
-        self.filter_bar.pack_forget()
-        for child in self.details_frame.winfo_children():
-            child.destroy()
-        ctk.CTkButton(self.details_frame, text='Назад', width=90, command=back).pack(anchor='w', padx=8, pady=8)
-        box = ctk.CTkTextbox(self.details_frame, wrap='word', fg_color=self.colors['bg_secondary'])
-        box.pack(fill='both', expand=True, padx=8, pady=(0, 8))
-        box.insert('1.0', format_record(record))
-        box.configure(state='disabled')
-        self.details_frame.tkraise()
-
-    def _show_task_details(self, task):
-        self._view_generation += 1
-        generation = self._view_generation
-        fallback = dict(session=dict(name=task.channel_name, state=task_state(task),
-            output_path=task.output_path, expected_seconds=task.expected_seconds,
-            actual_seconds=task.actual_seconds, missing_seconds=task.missing_seconds,
-            scheduled_start=task.scheduled_start, scheduled_end=task.scheduled_end,
-            last_media_at=task.last_media_at,
-            retries=task.retry_count, pauses=task.pause_count, parts=list(task.parts),
-            error=task.error_message or task.storage_warning or task.storage_error), events=[])
-        def read():
-            try:
-                record = self.recorder.history.read(task.task_id) if self.recorder.history else None
-            except Exception:
-                record = None
-            def apply():
-                if generation == self._view_generation and self.winfo_exists():
-                    self._show_record(record or fallback, self._show_list)
-            if not self.recorder._closing:
-                self.after(0, apply)
-        threading.Thread(target=read, daemon=True, name='RecordingDetailsRead').start()
+    def _show_task_details(self, task_id):
+        from gui.recording_history import open_diagnostics
+        open_diagnostics(self, self.recorder, task_id)
 
     def _dismiss_notice(self):
         self.notice.pack_forget()
@@ -390,7 +358,7 @@ class RecordingPanel(ctk.CTkFrame):
         status = ctk.CTkLabel(title, text='', font=ctk.CTkFont(size=11, weight='bold'), anchor='w')
         status.grid(row=0, column=1, sticky='e', padx=(6, 0))
         status.configure(cursor='hand2')
-        status.bind('<Button-1>', lambda event, item=task: self._show_task_details(item))
+        status.bind('<Button-1>', lambda event, tid=task.task_id: self._show_task_details(tid))
         actions = ctk.CTkFrame(row, fg_color='transparent')
         actions.grid(row=0, column=3, sticky='e', padx=5, pady=2)
         def button(text, command, icon=None):
@@ -405,7 +373,7 @@ class RecordingPanel(ctk.CTkFrame):
         folder = button('', lambda: self._open_file(task), 'folder')
         play = button('Открыть MP4', lambda: self._open_file(task, reveal=False))
         play.configure(width=80)
-        details = button('i', lambda: self._show_task_details(task))
+        details = button('i', lambda tid=task.task_id: self._show_task_details(tid))
         merge = ctk.CTkButton(actions, text='Объединить', width=88, height=26,
                               command=lambda: self._merge_parts(task))
         self.task_widgets[task.task_id] = dict(row=row, title=title, name_lbl=name, full_name=task.channel_name,
