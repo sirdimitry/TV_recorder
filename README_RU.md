@@ -219,9 +219,9 @@ MP4** из пригодных частей, без ручного нажатия
 
 ## Установка приложения
 
-**Версия 1.1.59 доступна в виде готового DMG для Mac с Apple Silicon.**
-Скачайте [TV Recorder 1.1.59 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.1.59/TV_Recorder_v1.1.59_Apple_Silicon.dmg)
-или откройте [описание релиза и контрольную сумму SHA-256](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.1.59).
+**Версия 1.2.5 доступна в виде готового DMG для Mac с Apple Silicon.**
+Скачайте [TV Recorder 1.2.5 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.2.5/TV_Recorder_v1.2.5_Apple_Silicon.dmg)
+или откройте [описание релиза и контрольную сумму SHA-256](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.2.5).
 
 Скачайте [последний готовый DMG](https://github.com/sirdimitry/TV_recorder/releases/latest) с GitHub, откройте его и перетащите **TV Recorder** в **Applications**.
 На [странице последнего релиза](https://github.com/sirdimitry/TV_recorder/releases/latest) указана актуальная версия и доступен установщик. Приложение

@@ -1,3 +1,7 @@
+## 1.2.5 — 2026-12-07
+
+- Add live recording diagnostics by session UUID with sanitized TXT and JSON exports.
+
 ## 1.2.1 — 2026-12-02
 
 - Put active recordings first with compact rows and collapse the schedule editor by default.
