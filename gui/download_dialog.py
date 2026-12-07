@@ -18,7 +18,7 @@ from utils.config import Config
 from utils.tk_helpers import bind_cyrillic_layout_shortcuts
 from utils.timecode import parse_clip_time
 
-RESOLUTIONS = ["1080p", "720p", "480p", "360p"]
+DEFAULT_DOWNLOAD_HEIGHT = 1080
 
 
 def show_add_download_dialog(parent, colors, storage, downloader, on_added=None):
@@ -45,16 +45,14 @@ def show_add_download_dialog(parent, colors, storage, downloader, on_added=None)
 
     ctk.CTkLabel(body, text="Разрешение:", text_color=c['text_secondary']).grid(
         row=2, column=0, padx=(0, 12), pady=8, sticky='w')
-    resolution_var = tk.StringVar(value=RESOLUTIONS[0])
-    ctk.CTkOptionMenu(body, values=RESOLUTIONS, variable=resolution_var, height=32,
-                       corner_radius=Config.RADIUS_SM, fg_color=c['bg_primary'],
-                       button_color=c['bg_tertiary'], button_hover_color=c['bg_hover'],
-                       text_color=c['text_primary']).grid(row=2, column=1, pady=8, sticky='w')
+    resolution_var = tk.StringVar(value='—')
+    resolution_menu = ctk.CTkOptionMenu(
+        body, values=[], variable=resolution_var, height=32, state='disabled',
+        corner_radius=Config.RADIUS_SM, fg_color=c['bg_primary'],
+        button_color=c['bg_tertiary'], button_hover_color=c['bg_hover'],
+        text_color=c['text_primary'])
+    resolution_menu.grid(row=2, column=1, pady=8, sticky='w')
 
-    # Дропдаун качества реально на что-то влияет, только если у источника
-    # больше одного варианта — у многих встраиваемых плееров новостных
-    # сайтов доступно ровно одно (см. list_available_heights) — эта строка
-    # честно говорит, во что выбор превратится, а не оставляет гадать.
     quality_hint = ctk.CTkLabel(body, text="", font=ctk.CTkFont(size=10), text_color=c['text_muted'],
                                  justify='left', wraplength=430)
     quality_hint.grid(row=3, column=0, columnspan=2, sticky='w', pady=(0, 0))
@@ -79,75 +77,70 @@ def show_add_download_dialog(parent, colors, storage, downloader, on_added=None)
                   corner_radius=Config.RADIUS_SM, fg_color=c['bg_tertiary'], hover_color=c['bg_hover'],
                   text_color=c['text_primary']).grid(row=0, column=1)
 
-    detect_generation = {'id': 0}
-    debounce = {'after_id': None}
+    detect_generation = 0
+    detection_timer = None
+    checked_url = None
 
     def on_url_change(*_):
-        if debounce['after_id']:
-            dialog._inline_page.after_cancel(debounce['after_id'])
-        debounce['after_id'] = dialog._inline_page.after(600, start_detection)
-
-    def start_detection():
+        nonlocal detect_generation, detection_timer, checked_url
+        detect_generation += 1
+        checked_url = None
+        if detection_timer is not None:
+            dialog._inline_page.after_cancel(detection_timer)
+            detection_timer = None
         url = url_var.get().strip()
-        if not url:
-            hint.configure(text="")
-            return
+        resolution_menu.configure(values=[], state='disabled')
+        resolution_var.set('Проверяем…' if url else '—')
+        quality_hint.configure(text='')
+        hint.configure(text='Ищем видео на странице…' if url else '')
+        download_button.configure(state='disabled')
+        if url:
+            detection_timer = dialog._inline_page.after(600, start_detection, url, detect_generation)
 
-        detect_generation['id'] += 1
-        my_generation = detect_generation['id']
-        hint.configure(text="Ищем видео на странице…")
-        quality_hint.configure(text="")
+    def start_detection(url, generation):
+        nonlocal detection_timer
+        detection_timer = None
 
         def resolve_async():
-            # Само разрешение по выбранному качеству досчитывается заново
-            # непосредственно при скачивании (core/downloader.py) — здесь
-            # только предпросмотр названия/превью/хронометража, дефолтного
-            # качества для этого достаточно.
-            info = resolve_link(url)
+            try:
+                info = resolve_link(url)
+                heights = list_available_heights(url, info) if info.ok else None
+            except Exception:
+                dialog._inline_page.after(0, apply, None, None)
+                return
+            dialog._inline_page.after(0, apply, info, heights)
 
-            def apply():
-                if my_generation != detect_generation['id']:
-                    return
-                if not info.ok:
-                    hint.configure(text=f"Не нашли видео по этой ссылке: {info.error}")
-                    return
-                minutes = int(info.duration // 60) if info.duration else None
-                duration_part = f", ~{minutes} мин" if minutes else ""
-                hint.configure(text=f"Найдено: {info.title}{duration_part}")
+        def apply(info, heights):
+            nonlocal checked_url
+            if generation != detect_generation:
+                return
+            if info is None or not info.ok:
+                resolution_var.set('—')
+                error = info.error if info else 'ошибка проверки источника'
+                hint.configure(text=f'Не удалось проверить ссылку: {error}')
+                return
 
-            dialog._inline_page.after(0, apply)
-
-            # Список доступных качеств — отдельным (более медленным) шагом
-            # после основного превью, чтобы название/превью не ждали лишний
-            # сетевой запрос — сама подпись обновится чуть позже, это не
-            # блокирует остальной диалог.
-            if info.ok:
-                heights = list_available_heights(url, info)
-
-                def apply_quality():
-                    if my_generation != detect_generation['id']:
-                        return
-                    if not heights:
-                        quality_hint.configure(text="")
-                    elif len(heights) == 1:
-                        quality_hint.configure(text=f"У источника доступно только {heights[0]}p "
-                                                     f"— выбор качества не повлияет")
-                    else:
-                        available = ", ".join(f"{h}p" for h in heights)
-                        quality_hint.configure(text=f"Доступные качества: {available}")
-
-                dialog._inline_page.after(0, apply_quality)
+            checked_url = url
+            minutes = int(info.duration // 60) if info.duration else None
+            duration_part = f', ~{minutes} мин' if minutes else ''
+            hint.configure(text=f'Найдено: {info.title}{duration_part}')
+            if heights:
+                options = [f'{height}p' for height in heights]
+                resolution_menu.configure(values=options, state='normal' if len(options) > 1 else 'disabled')
+                resolution_var.set(options[0])
+            else:
+                resolution_var.set('Авто')
+                quality_hint.configure(text='Источник не сообщил разрешение. Будет использован доступный поток.')
+            download_button.configure(state='normal')
 
         threading.Thread(target=resolve_async, daemon=True).start()
 
-    url_var.trace_add('write', on_url_change)
-
     def save():
         url = url_var.get().strip()
-        if not url:
-            messagebox.showwarning("Внимание", "Вставьте ссылку", parent=dialog)
+        if url != checked_url:
             return
-        target_height = int(resolution_var.get().rstrip('p'))
+        resolution = resolution_var.get()
+        target_height = DEFAULT_DOWNLOAD_HEIGHT if resolution == 'Авто' else int(resolution.removesuffix('p'))
         clip_start, clip_end = 0, None
         if clip_from.get().strip() or clip_to.get().strip():
             try:
@@ -186,6 +179,8 @@ def show_add_download_dialog(parent, colors, storage, downloader, on_added=None)
         bind_cyrillic_layout_shortcuts(entry)
     ctk.CTkLabel(body, text='Оставьте интервал пустым, чтобы скачать видео целиком.',
                 font=ctk.CTkFont(size=11), text_color=c['text_secondary']).grid(row=6, column=0, columnspan=2, sticky='w')
-    ctk.CTkButton(body, text="Скачать", command=save, height=36, corner_radius=Config.RADIUS_SM,
-                  fg_color=c['accent'], hover_color=c['accent_hover'], text_color=c['accent_text']
-                  ).grid(row=7, column=0, columnspan=2, pady=(16, 0), sticky='ew')
+    download_button = ctk.CTkButton(
+        body, text='Скачать', command=save, height=36, state='disabled',
+        fg_color=c['accent'], hover_color=c['accent_hover'], text_color=c['accent_text'])
+    download_button.grid(row=7, column=0, columnspan=2, pady=(16, 0), sticky='ew')
+    url_var.trace_add('write', on_url_change)

@@ -40,6 +40,19 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(task.connection_state, 'reconnecting')
             self.assertTrue(progress.check(now=32))
 
+    def test_header_bytes_do_not_confirm_recording_and_reconnect_is_visible_during_startup(self):
+        task = self.task()
+        progress = RecordingProgress(Mock(), task, Mock())
+        progress.feed('total_size=1024')
+        self.assertEqual(task.connection_state, 'connecting')
+        self.assertIsNone(task.last_media_at)
+        progress.notice_reconnect()
+        progress.check()
+        self.assertEqual(task.connection_state, 'reconnecting')
+        progress.feed('out_time_us=200000')
+        self.assertEqual(task.connection_state, 'recording')
+        self.assertIsNotNone(task.last_media_at)
+
     def test_startup_and_pause_have_separate_grace(self):
         task = self.task()
         progress = RecordingProgress(Mock(), task, Mock())

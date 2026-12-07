@@ -71,6 +71,7 @@ def session_for(channel):
 @dataclass(eq=False)
 class ArchiveDownload:
     request: ArchiveRequest
+    directory: Path
     progress: ArchiveProgress = field(default_factory=ArchiveProgress)
     status: str = 'В очереди'
     output: Path | None = None
@@ -250,8 +251,8 @@ class ArchiveController:
     def download(self, request, directory):
         if self._closed:
             return None
-        job = ArchiveDownload(request)
-        self._submit(self._save(job, Path(directory)))
+        job = ArchiveDownload(request, Path(directory))
+        self._submit(self._save(job, job.directory))
         return job
 
     async def _save(self, job, directory):

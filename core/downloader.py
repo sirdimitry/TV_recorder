@@ -23,8 +23,12 @@ from core.disk_space import DiskGuard, ensure_space
 from core.link_resolver import resolve_link
 from core.media_probe import COMPLETED, PARTIAL, classify_media, assess_probe
 from core.stream_resolver import RECONNECT_OPTS, hls_opts, resolve_variant_url
+from utils.video_format import FIT_16_9
 from utils.filenames import unique_media_path
 from utils.logger import logger
+
+
+RETRYABLE_DOWNLOAD_STATUSES = frozenset({'error', 'processing_error', 'partial', 'canceled'})
 
 
 class DownloadTask:
@@ -244,6 +248,38 @@ class Downloader:
         self._notify_ui()
         return True
 
+    def retry_download(self, item):
+        """Restart a terminal row, including a descriptor loaded from history."""
+        from core.youtube_transfer import supported
+
+        task_id = item.get('id')
+        with self._lock:
+            previous = self.tasks.get(task_id)
+            if previous is not None and previous.worker_active:
+                return False
+            if previous is not None:
+                item = previous.to_dict()
+            if (self._closing or item.get('status') not in RETRYABLE_DOWNLOAD_STATUSES
+                    or not task_id or not item.get('url') or not item.get('output_dir')):
+                return False
+
+            task = DownloadTask(task_id, item['url'], item.get('target_height') or 720,
+                                Path(item['output_dir']))
+            task.name = item.get('name') or task.url
+            task.thumbnail = item.get('thumbnail') or ''
+            task.clip_start = item.get('clip_start') or 0
+            task.clip_end = item.get('clip_end')
+            # Keep any file from the earlier attempt. The worker chooses a new path.
+            task.resume_supported = supported(task.url, task.clip_end)
+            task.on_complete = previous.on_complete if previous is not None else None
+            task.worker_active = True
+            self.tasks[task_id] = task
+            worker = threading.Thread(target=self._run_worker, args=(task,), daemon=True)
+            self._workers.add(worker)
+        worker.start()
+        self._notify_ui()
+        return True
+
     def restore_download(self, item):
         """Restore resumable descriptors as paused; never start network IO here."""
         from core.youtube_transfer import supported
@@ -332,6 +368,13 @@ class Downloader:
             return False
 
     def _run(self, task: DownloadTask):
+        for attempt in range(3):
+            if self._is_canceled(task):
+                return
+            if not self._download_attempt(task, retry_tls=attempt < 2):
+                return
+
+    def _download_attempt(self, task: DownloadTask, *, retry_tls: bool):
         if not self._check_task_directory(task):
             return
         info = resolve_link(task.url, target_height=task.target_height)
@@ -386,11 +429,14 @@ class Downloader:
         progress_opts = ['-progress', 'pipe:1', '-nostats']
 
         video_url = info.video_url
+        # Seek each input to the same timestamp. With transcoding FFmpeg
+        # decodes from the preceding keyframe and discards the preroll.
+        seek_opts = ['-ss', str(task.clip_start)] if task.clip_end is not None and task.clip_start else []
         if info.audio_url:
             cmd = [
                 'ffmpeg', '-y', *progress_opts,
-                *RECONNECT_OPTS, *hls_opts(video_url), '-headers', headers, '-i', video_url,
-                *RECONNECT_OPTS, *hls_opts(info.audio_url), '-headers', headers, '-i', info.audio_url,
+                *RECONNECT_OPTS, *hls_opts(video_url), '-headers', headers, *seek_opts, '-i', video_url,
+                *RECONNECT_OPTS, *hls_opts(info.audio_url), '-headers', headers, *seek_opts, '-i', info.audio_url,
                 '-map', '0:v:0', '-map', '1:a:0',
                 '-c', 'copy',
                 '-err_detect', 'ignore_err',
@@ -406,7 +452,7 @@ class Downloader:
                 'ffmpeg', '-y', *progress_opts,
                 *RECONNECT_OPTS, *hls_opts(video_url),
                 '-headers', headers,
-                '-i', video_url,
+                *seek_opts, '-i', video_url,
                 '-c', 'copy',
                 '-err_detect', 'ignore_err',
                 '-fflags', '+genpts+discardcorrupt',
@@ -416,11 +462,11 @@ class Downloader:
             ]
 
         if task.clip_end is not None:
-            # Decode to the requested position; this also works on sources
-            # without HTTP Range support. Stream copy would cut at keyframes.
             codec_position = cmd.index('-c')
-            cmd[codec_position:codec_position+2] = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac']
-            cmd[-1:-1] = ['-ss', str(task.clip_start), '-t', str(task.clip_end - task.clip_start)]
+            cmd[codec_position:codec_position+2] = [
+                '-vf', FIT_16_9, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+                '-pix_fmt', 'yuv420p', '-c:a', 'aac']
+            cmd[-1:-1] = ['-t', str(task.clip_end - task.clip_start)]
 
         if not self._check_task_directory(task):
             return
@@ -484,6 +530,31 @@ class Downloader:
 
         process_ok = (returncode == 0 or returncode == 255) and not task.storage_error
         result_status, probe = classify_media(output_path, process_ok, expect_audio=bool(info.audio_url))
+        stderr = ''.join(stderr_lines)
+        tls_error = 'Unable to negotiate TLS/SSL session' in stderr
+        if (tls_error and not probe.readable and returncode != 0
+                and not task.storage_error and not task.downloaded_bytes):
+            if retry_tls:
+                try:
+                    output_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.exception('Downloader: не удалось очистить файл перед повтором')
+                else:
+                    with self._lock:
+                        if self._closing or task.status == 'canceled':
+                            return
+                        task.status = 'retrying'
+                        task.output_path = None
+                        task.error_message = ''
+                        task.elapsed_seconds = 0
+                        task.downloaded_bytes = 0
+                        task.progress = None
+                        task.speed_bps = task.eta_seconds = None
+                    logger.warning('Downloader: ошибка TLS при открытии потока, обновляем ссылку на CDN')
+                    self._notify_ui()
+                    return True
+            task.error_message = 'Не удалось установить защищённое соединение с сервером видео. Повторите загрузку.'
+
         assessment = assess_probe(probe, process_ok, expect_audio=bool(info.audio_url), expected_duration=task.duration)
         result_status = assessment.status
         task.actual_duration, task.missing_seconds = assessment.actual_duration, assessment.missing_seconds
@@ -516,7 +587,7 @@ class Downloader:
                     logger.warning(f"Downloader: частично сохранён '{task.name}': {task.error_message}")
                 else:
                     task.status = 'processing_error'
-                    err_msg = ''.join(stderr_lines)[-500:]
+                    err_msg = stderr[-500:]
                     task.error_message = task.error_message or f"{probe.error}. {err_msg}".strip()
                     logger.error(f"Downloader: ошибка обработки '{task.name}' (code {returncode}): {task.error_message}")
 

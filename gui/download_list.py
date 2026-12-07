@@ -2,12 +2,14 @@
 import subprocess
 import sys
 import threading
+import tkinter as tk
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 import customtkinter as ctk
 from PIL import Image
 
+from core.downloader import RETRYABLE_DOWNLOAD_STATUSES
 from utils.config import Config
 from utils.icons import get_icon
 from utils.logger import logger
@@ -126,7 +128,7 @@ class DownloadList(ctk.CTkFrame):
             ctk.CTkButton(header_row, text="", image=get_icon('plus', c['accent_text'], 14), width=26, height=26,
                           corner_radius=Config.RADIUS_SM, fg_color=c['accent'], hover_color=c['accent_hover'],
                           command=self.on_add).pack(side='right')
-        ctk.CTkButton(header_row, text="Очистить всё", height=26,
+        ctk.CTkButton(header_row, text="Очистить завершённые", height=26,
                       corner_radius=Config.RADIUS_SM, fg_color='transparent',
                       hover_color=c['bg_hover'], text_color=c['text_secondary'],
                       command=self._clear_all).pack(side='right', padx=(0, 6))
@@ -140,12 +142,32 @@ class DownloadList(ctk.CTkFrame):
         self.scroll_frame = ctk.CTkScrollableFrame(self, fg_color='transparent')
         self.scroll_frame.pack(fill='both', expand=True, padx=6, pady=(0, 6))
 
-    def add_archive_download(self, job, on_count):
+        self._bind_scroll(self.scroll_frame._parent_frame)
+
+    def _bind_scroll(self, widget):
+        tk.Misc.bind(widget, '<MouseWheel>', self._scroll_downloads, add='+')
+        if sys.platform.startswith('linux'):
+            for event in ('<Button-4>', '<Button-5>'):
+                tk.Misc.bind(widget, event, self._scroll_downloads, add='+')
+        for child in widget.winfo_children():
+            self._bind_scroll(child)
+
+    def _scroll_downloads(self, event):
+        if event.num in (4, 5):
+            units = -1 if event.num == 4 else 1
+        elif sys.platform == 'darwin':
+            units = -event.delta
+        else:
+            units = -int(event.delta / 120) * 3
+        self.scroll_frame._parent_canvas.yview_scroll(units, 'units')
+        return 'break'
+
+    def add_archive_download(self, job, on_count, retry, *, before=None):
         self._clear_empty_placeholder()
         c = self.colors
         request = job.request
         row = ctk.CTkFrame(self.scroll_frame, fg_color=c['bg_tertiary'])
-        row.pack(fill='x', padx=4, pady=3)
+        row.pack(fill='x', padx=4, pady=3, before=before)
         row.columnconfigure(0, weight=1)
         finish = f'{request.end:%H:%M:%S}' if request.start.date() == request.end.date() else f'{request.end:%d.%m %H:%M:%S}'
         title = f'{request.channel.name} · {request.start:%d.%m.%Y %H:%M:%S}–{finish} МСК'
@@ -161,7 +183,17 @@ class DownloadList(ctk.CTkFrame):
         button = ctk.CTkButton(row, text='Отменить', width=82, height=24,
                                command=lambda: self._cancel_archive(job))
         button.grid(row=0, column=3, padx=(4, 8), pady=4)
-        self._archive_rows[job] = (row, bar, status, button)
+        retry_button = ctk.CTkButton(row, text='Повторить', width=82, height=24,
+                                     command=lambda: self._retry_archive(job, retry))
+        retry_button.grid(row=0, column=4, padx=(0, 4))
+        retry_button.grid_remove()
+        delete_button = ctk.CTkButton(row, text='', image=get_icon('close', c['text_secondary'], 16),
+                                      width=24, height=24, fg_color='transparent', hover_color=c['bg_hover'],
+                                      command=lambda: self._delete_archive(job))
+        delete_button.grid(row=0, column=5, padx=(0, 4))
+        delete_button.grid_remove()
+        self._bind_scroll(row)
+        self._archive_rows[job] = (row, bar, status, button, retry_button, delete_button)
         self._archive_active.add(job)
         self._archive_on_count = on_count
         if self._archive_poll_id is None:
@@ -172,7 +204,7 @@ class DownloadList(ctk.CTkFrame):
     def _poll_archive_downloads(self):
         self._archive_poll_id = None
         for job in tuple(self._archive_active):
-            _, bar, status, button = self._archive_rows[job]
+            _, bar, status, button, retry_button, delete_button = self._archive_rows[job]
             state = job.status
             percent = job.progress.percent
             text = f'{state} {percent}' if state == 'Загрузка' else state
@@ -182,15 +214,37 @@ class DownloadList(ctk.CTkFrame):
             if state in ('В очереди', 'Загрузка'):
                 continue
             self._archive_active.discard(job)
+            delete_button.grid()
+            button.configure(state='normal')
             if job.output:
                 button.configure(text='Показать', command=lambda path=job.output: self._reveal_file(str(path)))
             elif job.error:
                 button.configure(text='Подробнее', command=lambda error=job.error: self._archive_error(error))
+                retry_button.grid()
             else:
-                button.configure(text='Отменено', state='disabled')
+                button.grid_remove()
+                retry_button.grid()
         self._archive_on_count(len(self._archive_active))
         if self._archive_active:
             self._archive_poll_id = self.after(350, self._poll_archive_downloads)
+
+    def _retry_archive(self, job, retry):
+        if job in self._archive_active or job not in self._archive_rows:
+            return
+        replacement = retry()
+        if replacement is not None:
+            row = self._archive_rows.pop(job)[0]
+            self.add_archive_download(replacement, self._archive_on_count, retry, before=row)
+            row.destroy()
+
+    def _delete_archive(self, job):
+        if job in self._archive_active:
+            return
+        widgets = self._archive_rows.pop(job, None)
+        if widgets:
+            widgets[0].destroy()
+        if not self.row_widgets and not self._archive_rows:
+            self._show_empty_placeholder()
 
     def _archive_error(self, error):
         from gui.inline_messages import messagebox
@@ -204,10 +258,10 @@ class DownloadList(ctk.CTkFrame):
         button.configure(state='disabled', text='Отмена…')
 
     def load_downloads(self, items: List[Dict]):
-        for widget in self.scroll_frame.winfo_children():
-            widget.destroy()
+        for widgets in self.row_widgets.values():
+            widgets['row'].destroy()
         self.row_widgets.clear()
-        self._empty_label = None
+        self._clear_empty_placeholder()
 
         # 'downloading' в данных с диска — это либо реально идущая сейчас
         # задача (тогда в self.downloader есть живая DownloadTask с тем же
@@ -223,12 +277,15 @@ class DownloadList(ctk.CTkFrame):
                     item.update(restored.to_dict())
         live_ids = {t.task_id for t in self.downloader.get_all_downloads()} if self.downloader else set()
         for item in items:
-            if item.get('status') == 'downloading' and item.get('id') not in live_ids:
-                item['status'] = 'error'
-                item['error_message'] = item.get('error_message') or 'Прервано закрытием приложения'
+            if item.get('id') not in live_ids:
+                item['worker_active'] = False
+                if item.get('status') in ('resolving', 'downloading', 'retrying', 'processing', 'pausing'):
+                    item['status'] = 'error'
+                    item['error_message'] = item.get('error_message') or 'Прервано закрытием приложения'
 
         if not items:
-            self._show_empty_placeholder()
+            if not self._archive_rows:
+                self._show_empty_placeholder()
             return
 
         for item in items:
@@ -346,26 +403,30 @@ class DownloadList(ctk.CTkFrame):
         # работать со старыми данными (например, с ещё пустым output_path).
         btn_folder = icon_btn(actions, 'folder', c['text_secondary'],
                                lambda d=download_id: self._open_folder(d))
-        btn_folder.pack(side='left', padx=1)
+        btn_folder.grid(row=0, column=0, padx=1)
 
         btn_pause = ctk.CTkButton(actions, text='Пауза', width=100, height=30,
                                   command=lambda d=download_id: self._on_pause(d))
-        btn_pause.pack(side='left', padx=3)
+        btn_pause.grid(row=0, column=1, padx=3)
+        btn_retry = ctk.CTkButton(actions, text='Повторить', width=100, height=30,
+                                  command=lambda d=download_id: self._on_retry(d))
+        btn_retry.grid(row=0, column=1, padx=3)
 
         btn_cancel = icon_btn(actions, 'stop', c['red'], lambda d=download_id: self._on_cancel(d))
-        btn_cancel.pack(side='left', padx=1)
+        btn_cancel.grid(row=0, column=2, padx=1)
 
-        btn_delete = icon_btn(actions, 'trash', c['text_secondary'], lambda d=download_id: self._on_delete(d))
-        btn_delete.pack(side='left', padx=1)
+        btn_delete = icon_btn(actions, 'close', c['text_secondary'], lambda d=download_id: self._on_delete(d))
+        btn_delete.grid(row=0, column=3, padx=1)
 
         self.row_widgets[download_id] = {
             'row': row, 'thumb_label': thumb_label, 'label_name': label_name, 'badge': badge,
             'status_dot': status_dot, 'error_label': error_label, 'progress_bar': progress_bar,
             'progress_label': progress_label, 'progress_strip': progress_strip,
-            'btn_folder': btn_folder, 'btn_cancel': btn_cancel, 'btn_pause': btn_pause, 'item': item,
+            'btn_folder': btn_folder, 'btn_cancel': btn_cancel, 'btn_pause': btn_pause, 'btn_retry': btn_retry, 'btn_delete': btn_delete, 'item': item,
             'thumbnail_loaded': False, 'progress_shown': False, 'error_shown': False,
             'full_name': name, 'full_error': '', 'bar_mode': 'determinate',
         }
+        self._bind_scroll(row)
         self._apply_status(download_id, item)
         self._update_row_widths(download_id, info_frame.winfo_width())
 
@@ -499,8 +560,18 @@ class DownloadList(ctk.CTkFrame):
             widgets['progress_shown'] = False
 
         widgets['btn_folder'].configure(state='normal' if status in ('done', 'partial') else 'disabled')
-        widgets['btn_cancel'].configure(
-            state='normal' if status in ('resolving', 'downloading', 'retrying', 'pausing', 'paused', 'processing') else 'disabled')
+        active = status in ('resolving', 'downloading', 'retrying', 'pausing', 'paused', 'processing')
+        retry = bool(self.downloader and item.get('url') and item.get('output_dir')
+                     and status in RETRYABLE_DOWNLOAD_STATUSES and not item.get('worker_active'))
+        for button, visible in (
+                (widgets['btn_cancel'], active and status != 'paused'),
+                (widgets['btn_pause'], active and item.get('resume_supported')),
+                (widgets['btn_retry'], retry),
+                (widgets['btn_delete'], not active and not item.get('worker_active'))):
+            if visible:
+                button.grid()
+            else:
+                button.grid_remove()
 
         # Превью появляется только после resolve — при создании строки
         # (status='resolving') его ещё нет, а на этот момент вызывается
@@ -555,6 +626,11 @@ class DownloadList(ctk.CTkFrame):
         else:
             subprocess.run(['open', str(Path(output_path).parent)])
 
+    def _on_retry(self, download_id):
+        widgets = self.row_widgets.get(download_id)
+        if widgets and self.downloader and self.downloader.retry_download(widgets['item']):
+            widgets['btn_retry'].grid_remove()
+
     def _on_pause(self, download_id):
         if self.downloader:
             item = self.row_widgets.get(download_id, {}).get('item', {})
@@ -578,14 +654,11 @@ class DownloadList(ctk.CTkFrame):
         return True
 
     def _on_delete(self, download_id: str):
-        # "Удалить" убирает строку из списка — файл уже готовой загрузки не
-        # трогаем (cancel_download() удалил бы его, но это для НЕЗАВЕРШЁННОЙ
-        # закачки — здесь только чистим саму задачу/историю).
         item = self.row_widgets.get(download_id, {}).get('item', {})
+        if (item.get('worker_active') or item.get('status') in (
+                'resolving', 'downloading', 'retrying', 'pausing', 'paused', 'processing')):
+            return
         if self.downloader:
-            if item.get('status') in ('resolving', 'downloading', 'retrying', 'pausing', 'paused', 'processing'):
-                if self._on_cancel(download_id) is False:
-                    return
             self.downloader.remove_task(download_id)
         # Дожидаемся ранее поставленной в очередь пакетной записи, иначе она
         # могла бы вернуть только что удалённую строку обратно в JSON.
@@ -595,35 +668,27 @@ class DownloadList(ctk.CTkFrame):
         widgets = self.row_widgets.pop(download_id, None)
         if widgets:
             widgets['row'].destroy()
+        if not self.row_widgets and not self._archive_rows:
+            self._show_empty_placeholder()
 
     def _clear_all(self):
-        if not self.row_widgets and not self._archive_rows and not (self.storage and self.storage.get_downloads()):
+        active_statuses = {'resolving', 'downloading', 'retrying', 'pausing', 'paused', 'processing'}
+        finished = [key for key, widgets in self.row_widgets.items()
+                    if widgets['item'].get('status') not in active_statuses
+                    and not widgets['item'].get('worker_active')]
+        archive_finished = self._archive_rows.keys() - self._archive_active
+        if not finished and not archive_finished:
             return
         from gui.inline_messages import messagebox
         if not messagebox.askyesno(
-                "Очистить загрузки",
-                "Очистить всю историю загрузок?\nНезавершённые загрузки и временные части будут удалены. Готовые файлы останутся на диске.",
+                'Очистить загрузки',
+                'Убрать завершённые и остановленные задачи из списка? Файлы останутся на диске.',
                 parent=self.root):
             return
-
-        if self.downloader:
-            for task in self.downloader.get_all_downloads():
-                if task.status in ('resolving', 'downloading', 'retrying', 'pausing', 'paused', 'processing'):
-                    self.downloader.cancel_download(task.task_id)
-                self.downloader.remove_task(task.task_id)
-
-        # Завершаем более раннее сохранение перед окончательной пустой записью.
-        self.flush_persistence()
-        if self.storage:
-            self.storage.delete_all_downloads()
-        self._last_queued_status.clear()
-        for job in self._archive_active:
-            job.progress.stop_requested = True
-        self._archive_active.clear()
-        if self._archive_rows:
-            self._archive_rows.clear()
-            self._archive_on_count(0)
-        self.load_downloads([])
+        for download_id in finished:
+            self._on_delete(download_id)
+        for job in archive_finished:
+            self._delete_archive(job)
 
     def _on_downloader_update(self):
         self.after(0, self._refresh_from_downloader)

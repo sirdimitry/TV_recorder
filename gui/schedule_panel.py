@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable, Dict, List, Optional
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
 import customtkinter as ctk
 
@@ -13,6 +14,7 @@ from core.storage import Storage
 from utils.config import Config
 from utils.icons import get_icon
 from utils.logger import logger
+from utils.tk_helpers import bind_cyrillic_layout_shortcuts
 from utils.timecode import format_clock_time, parse_clock_time
 
 
@@ -21,13 +23,17 @@ class TimeEntry(ctk.CTkEntry):
 
     def __init__(self, parent, **kwargs):
         self.value = tk.StringVar()
-        self._formatting = False
+        self._format_after_id = None
         super().__init__(parent, textvariable=self.value, **kwargs)
-        self.value.trace_add('write', self._format_value)
+        bind_cyrillic_layout_shortcuts(self)
+        self.value.trace_add('write', self._queue_format)
 
-    def _format_value(self, *_):
-        if self._formatting:
-            return
+    def _queue_format(self, *_):
+        # Tk completes its edit and updates INSERT after notifying the variable trace.
+        if self._format_after_id is None:
+            self._format_after_id = self.after_idle(self._format_value)
+
+    def _format_value(self):
         raw_value = self.value.get()
         try:
             cursor_position = self.index(tk.INSERT)
@@ -39,6 +45,7 @@ class TimeEntry(ctk.CTkEntry):
         segments = raw_value.split(':')
         if len(segments) in (2, 3) and all(part.isdigit() for part in segments) and \
                 len(segments[-1]) <= 2 and (len(segments) == 2 or len(segments[1]) <= 2):
+            self._format_after_id = None
             return
         digits = ''.join(char for char in raw_value if char.isdigit())[:6]
         if len(digits) <= 2:
@@ -48,11 +55,15 @@ class TimeEntry(ctk.CTkEntry):
         else:
             formatted = f"{digits[:2]}:{digits[2:4]}:{digits[4:]}"
         if formatted != raw_value:
-            self._formatting = True
             self.value.set(formatted)
-            self._formatting = False
             new_cursor_position = digits_before_cursor + (digits_before_cursor > 2) + (digits_before_cursor > 4)
-            self.after_idle(lambda: self.icursor(min(new_cursor_position, len(formatted))))
+            self.icursor(min(new_cursor_position, len(formatted)))
+        self._format_after_id = None
+
+    def destroy(self):
+        if self._format_after_id is not None:
+            self.after_cancel(self._format_after_id)
+        super().destroy()
 
     def set_time(self, value: str):
         self.value.set(value)
@@ -65,13 +76,15 @@ class SchedulePanel(ctk.CTkFrame):
 
     def __init__(self, parent, on_schedule_changed: Optional[Callable] = None,
                  on_record_now: Optional[Callable] = None,
-                 on_clear_recordings: Optional[Callable] = None):
+                 on_clear_recordings: Optional[Callable] = None,
+                 on_link_added: Optional[Callable] = None):
         super().__init__(parent, fg_color='transparent')
         self.colors = Config.COLORS
         self.storage = Storage()
         self.on_schedule_changed = on_schedule_changed
         self.on_record_now = on_record_now
         self.on_clear_recordings = on_clear_recordings
+        self.on_link_added = on_link_added
         self._channel_names: List[str] = []
         self._link_names: List[str] = []
         self._duration_detect_generation = 0
@@ -79,21 +92,23 @@ class SchedulePanel(ctk.CTkFrame):
         self.run_status: Dict[int, str] = {}
 
         self._setup_ui()
+        self.channel_var.trace_add('write', self._source_text_changed)
         self._apply_time_defaults()
         self.refresh()
 
     def _setup_ui(self):
         c = self.colors
 
-        header = ctk.CTkLabel(self, text="РАСПИСАНИЕ", font=ctk.CTkFont(size=12, weight='bold'),
-                               text_color=c['text_secondary'])
-        header.pack(fill='x', padx=14, pady=(12, 6), anchor='w')
+        header = ctk.CTkFrame(self, fg_color='transparent')
+        header.pack(fill='x', padx=12, pady=(4, 4))
+        ctk.CTkLabel(header, text='РАСПИСАНИЕ', font=ctk.CTkFont(size=12, weight='bold'),
+                     text_color=c['text_secondary']).pack(side='left')
+        self.form_toggle = ctk.CTkButton(header, text='Новая запись', width=112, height=28,
+                                         command=self._toggle_form)
+        self.form_toggle.pack(side='right')
 
-        form_frame = ctk.CTkFrame(self, fg_color=c['bg_tertiary'], corner_radius=Config.RADIUS_SM)
-        form_frame.pack(fill='x', padx=10, pady=(0, 8))
-
-        ctk.CTkLabel(form_frame, text="Новая запись", font=ctk.CTkFont(size=11, weight='bold'),
-                     text_color=c['text_secondary']).pack(anchor='w', padx=12, pady=(10, 4))
+        form_frame = self.form_frame = ctk.CTkFrame(
+            self, fg_color=c['bg_tertiary'], corner_radius=Config.RADIUS_SM)
 
         # Источник: канал из списка IPTV или своя ссылка
         source_frame = ctk.CTkFrame(form_frame, fg_color='transparent')
@@ -126,6 +141,14 @@ class SchedulePanel(ctk.CTkFrame):
         self.channel_combo.bind('<MouseWheel>', self._scroll_channel_selection)
         self.channel_combo.bind('<Button-4>', lambda event: self._scroll_channel_selection(event, -1))
         self.channel_combo.bind('<Button-5>', lambda event: self._scroll_channel_selection(event, 1))
+
+        self.link_combo = ctk.CTkComboBox(
+            channel_frame, values=[], variable=self.channel_var, height=30,
+            corner_radius=Config.RADIUS_SM, fg_color=c['bg_secondary'],
+            border_color=c['border'], button_color=c['bg_tertiary'],
+            text_color=c['text_primary'], command=lambda _: self._on_source_changed())
+        bind_cyrillic_layout_shortcuts(self.link_combo)
+        self.link_combo.bind('<Return>', lambda _: self._on_source_changed())
 
         # Время
         time_frame = ctk.CTkFrame(form_frame, fg_color='transparent')
@@ -171,36 +194,36 @@ class SchedulePanel(ctk.CTkFrame):
         btn_frame = ctk.CTkFrame(form_frame, fg_color='transparent')
         btn_frame.pack(fill='x', padx=12, pady=(6, 12))
 
-        self.btn_add = ctk.CTkButton(btn_frame, text="Добавить", image=get_icon('plus', c['accent_text'], 12),
+        self.btn_add = ctk.CTkButton(btn_frame, width=88, text="Добавить", image=get_icon('plus', c['accent_text'], 12),
                                       compound='left', height=30, corner_radius=Config.RADIUS_SM,
                                       fg_color=c['accent'], hover_color=c['accent_hover'], text_color=c['accent_text'],
                                       command=self._add_schedule)
         self.btn_add.pack(side='left', padx=(0, 4))
 
-        self.btn_update = ctk.CTkButton(btn_frame, text="Обновить", image=get_icon('refresh', c['text_primary'], 12),
+        self.btn_update = ctk.CTkButton(btn_frame, width=88, text="Обновить", image=get_icon('refresh', c['text_primary'], 12),
                                          compound='left', height=30, corner_radius=Config.RADIUS_SM,
                                          fg_color=c['bg_secondary'], hover_color=c['bg_hover'],
                                          text_color=c['text_primary'], state='disabled',
                                          command=self._update_schedule)
-        self.btn_update.pack(side='left', padx=4)
 
-        self.btn_delete_form = ctk.CTkButton(btn_frame, text="Удалить", image=get_icon('trash', c['text_primary'], 12),
+
+        self.btn_delete_form = ctk.CTkButton(btn_frame, width=88, text="Удалить", image=get_icon('trash', c['text_primary'], 12),
                                               compound='left', height=30, corner_radius=Config.RADIUS_SM,
                                               fg_color=c['bg_secondary'], hover_color=c['bg_hover'],
                                               text_color=c['text_primary'], state='disabled',
                                               command=self._delete_from_form)
-        self.btn_delete_form.pack(side='left', padx=4)
+
 
         # Записать выбранную строку прямо сейчас, не дожидаясь её времени в
         # расписании.
-        self.btn_record_now = ctk.CTkButton(btn_frame, text="Сейчас", image=get_icon('record', c['red'], 12),
+        self.btn_record_now = ctk.CTkButton(btn_frame, width=88, text="Сейчас", image=get_icon('record', c['red'], 12),
                                              compound='left', height=30, corner_radius=Config.RADIUS_SM,
                                              fg_color=c['bg_secondary'], hover_color=c['bg_hover'],
                                              text_color=c['text_primary'], state='disabled',
                                              command=self._record_selected_now)
         self.btn_record_now.pack(side='left', padx=4)
 
-        self.btn_clear_form = ctk.CTkButton(btn_frame, text="Очистить", height=30, corner_radius=Config.RADIUS_SM,
+        self.btn_clear_form = ctk.CTkButton(btn_frame, width=88, text="Очистить", height=30, corner_radius=Config.RADIUS_SM,
                                              fg_color='transparent', hover_color=c['bg_hover'],
                                              text_color=c['text_secondary'], command=self._clear_lists)
         self.btn_clear_form.pack(side='right')
@@ -210,7 +233,8 @@ class SchedulePanel(ctk.CTkFrame):
         table_frame.pack(fill='both', expand=True, padx=10, pady=(0, 8))
 
         columns = ('channel', 'source', 'time', 'days', 'active', 'status')
-        self.tree = ttk.Treeview(table_frame, columns=columns, show='headings', height=8)
+        self.table_frame = table_frame
+        self.tree = ttk.Treeview(table_frame, columns=columns, show='headings', height=3)
 
         self.tree.heading('channel', text='Канал / ссылка')
         self.tree.heading('source', text='Тип')
@@ -235,6 +259,24 @@ class SchedulePanel(ctk.CTkFrame):
         self.tree.bind('<<TreeviewSelect>>', self._on_tree_select)
         self.tree.bind('<Button-1>', self._on_tree_click, add='+')
 
+    def _toggle_form(self):
+        if self.form_frame.winfo_manager():
+            self._hide_form()
+        else:
+            if self.tree.selection():
+                self._clear_form()
+            if not self.start_time.get() or not self.end_time.get():
+                self._apply_time_defaults()
+            self._show_form()
+
+    def _show_form(self):
+        self.form_frame.pack(fill='x', padx=10, pady=(0, 6), before=self.table_frame)
+        self.form_toggle.configure(text='Свернуть')
+
+    def _hide_form(self):
+        self.form_frame.pack_forget()
+        self.form_toggle.configure(text='Новая запись')
+
     LABEL_TO_TYPE = {'Канал': 'channel', 'Ссылка': 'link'}
     TYPE_TO_LABEL = {'channel': 'Канал', 'link': 'Ссылка'}
 
@@ -256,16 +298,43 @@ class SchedulePanel(ctk.CTkFrame):
         self._maybe_detect_link_duration()
         self._update_record_now_button()
 
+    def _source_text_changed(self, *_):
+        self._duration_detect_generation += 1
+        self.duration_hint.configure(text='')
+        self._update_record_now_button()
+
+    @staticmethod
+    def _is_link_url(value):
+        try:
+            url = urlsplit(value)
+            return url.scheme in ('http', 'https') and bool(url.hostname) and not any(
+                char.isspace() for char in value)
+        except ValueError:
+            return False
+
     def _update_record_now_button(self):
-        name = self.channel_var.get()
-        available = name in self._names_for(self.source_type_var.get())
+        name = self.channel_var.get().strip()
+        source_type = self.source_type_var.get()
+        available = name in self._names_for(source_type) or (
+            source_type == 'link' and self._is_link_url(name))
         self.btn_record_now.configure(state='normal' if self.on_record_now and available else 'disabled')
 
     def _refresh_source_dropdown(self):
-        names = self._names_for(self.source_type_var.get())
-        self.channel_combo.configure(values=names or [''])
-        if self.channel_var.get() not in names:
-            self.channel_var.set(names[0] if names else '')
+        source_type = self.source_type_var.get()
+        names = self._names_for(source_type)
+        current = self.channel_var.get().strip()
+        if source_type == 'link':
+            self.channel_combo.pack_forget()
+            self.link_combo.configure(values=names)
+            self.link_combo.pack(side='left', padx=6, fill='x', expand=True)
+            if current and current not in names and not self._is_link_url(current):
+                self.channel_var.set('')
+        else:
+            self.link_combo.pack_forget()
+            self.channel_combo.pack(side='left', padx=6, fill='x', expand=True)
+            self.channel_combo.configure(values=names or [''])
+            if current not in names:
+                self.channel_var.set(names[0] if names else '')
 
     def refresh(self):
         """Обновляет таблицу и списки источников"""
@@ -310,7 +379,7 @@ class SchedulePanel(ctk.CTkFrame):
     def _format_status(status: Optional[str]) -> str:
         return {
             'checking': '… проверка',
-            'recording': '● идёт',
+            'recording': '● запущено',
             'completed': '✓ готово',
             'partial': '⚠ частично',
             'ended_early': '⚠ раньше',
@@ -405,8 +474,9 @@ class SchedulePanel(ctk.CTkFrame):
             self.duration_hint.configure(text="")
             return
         link = next((l for l in self.storage.get_links() if l.get('name') == name), None)
-        if not link or not link.get('url'):
-            self.duration_hint.configure(text="")
+        url = link.get('url') if link else name.strip()
+        if not url or not self._is_link_url(url):
+            self.duration_hint.configure(text='')
             return
 
         self._duration_detect_generation += 1
@@ -414,7 +484,7 @@ class SchedulePanel(ctk.CTkFrame):
         self.duration_hint.configure(text="Определяем длительность…")
 
         def worker():
-            info = resolve_link(link['url'])
+            info = resolve_link(url)
 
             def apply():
                 # Пока резолвили — выбор в форме мог уже поменяться.
@@ -464,9 +534,13 @@ class SchedulePanel(ctk.CTkFrame):
             messagebox.showwarning("Внимание", "Выберите хотя бы один день")
             return
 
+        source = self._selected_source()
+        if source is None:
+            return
+        channel_name = source['name']
         item = {
             'channel_name': channel_name,
-            'source_id': self._source_id_for_selection(),
+            'source_id': source.get('id'),
             'source_type': self.source_type_var.get(),
             'start_time': start,
             'end_time': end,
@@ -477,6 +551,7 @@ class SchedulePanel(ctk.CTkFrame):
         self.storage.add_schedule_item(item)
         self.refresh()
         self._clear_form()
+        self._hide_form()
 
         if self.on_schedule_changed:
             self.on_schedule_changed()
@@ -499,9 +574,13 @@ class SchedulePanel(ctk.CTkFrame):
 
         days = self._days_for_save()
 
+        source = self._selected_source()
+        if source is None:
+            return
+        channel_name = source['name']
         item = {
             'channel_name': channel_name,
-            'source_id': self._source_id_for_selection(),
+            'source_id': source.get('id'),
             'source_type': self.source_type_var.get(),
             'start_time': start,
             'end_time': end,
@@ -516,6 +595,7 @@ class SchedulePanel(ctk.CTkFrame):
         self.storage.update_schedule_item(index, item)
         self.refresh()
         self._clear_form()
+        self._hide_form()
 
         if self.on_schedule_changed:
             self.on_schedule_changed()
@@ -591,9 +671,12 @@ class SchedulePanel(ctk.CTkFrame):
             except (ValueError, TypeError):
                 var.set(False)
 
-        self.btn_add.configure(state='disabled')
+        self._show_form()
+        self.btn_add.pack_forget()
         self.btn_update.configure(state='normal')
         self.btn_delete_form.configure(state='normal')
+        self.btn_update.pack(side='left', padx=(0, 4), before=self.btn_record_now)
+        self.btn_delete_form.pack(side='left', padx=4, before=self.btn_record_now)
         self._update_record_now_button()
 
     @staticmethod
@@ -661,9 +744,9 @@ class SchedulePanel(ctk.CTkFrame):
             self.on_schedule_changed()
 
     def _clear_form_buttons(self):
-        self.btn_add.configure(state='normal')
-        self.btn_update.configure(state='disabled')
-        self.btn_delete_form.configure(state='disabled')
+        self.btn_update.pack_forget()
+        self.btn_delete_form.pack_forget()
+        self.btn_add.pack(side='left', padx=(0, 4), before=self.btn_record_now)
         self._update_record_now_button()
 
     def preselect_source(self, source_type: str, name: str):
@@ -697,23 +780,28 @@ class SchedulePanel(ctk.CTkFrame):
         if not self.on_record_now:
             return
         source_type = self.source_type_var.get()
-        name = self.channel_var.get()
-        if not name:
-            messagebox.showwarning("Внимание", "Выберите канал или ссылку")
-            return
+        target = self._selected_source()
+        if target:
+            self.on_record_now(source_type, target['name'], target)
+
+    def _selected_source(self):
+        source_type = self.source_type_var.get()
+        name = self.channel_var.get().strip()
         sources = self.storage.get_links() if source_type == 'link' else self.storage.get_channels()
-        target = next((source for source in sources if source.get('name') == name), None)
-
-        if not target:
-            messagebox.showwarning("Внимание", f"«{name}» не найден(а) — возможно, был(а) удалён(а)")
-            return
-
-        self.on_record_now(source_type, name, target)
-        logger.info(f"Запись выбранного в форме источника сейчас: {name} ({source_type})")
-
-    def _source_id_for_selection(self):
-        sources = (self.storage.get_links() if self.source_type_var.get() == 'link'
-                   else self.storage.get_channels())
-        selected_name = self.channel_var.get()
-        source = next((source for source in sources if source.get('name') == selected_name), None)
-        return source.get('id') if source else None
+        source = next((item for item in sources if item.get('name') == name), None)
+        if source:
+            return source
+        if source_type == 'link' and self._is_link_url(name):
+            source = next((item for item in sources if item.get('url') == name), None)
+            if source:
+                return source
+            source = self.storage.save_link({'name': name, 'url': name, 'type': 'auto'})
+            self._link_names.append(source['name'])
+            self.link_combo.configure(values=self._link_names)
+            if self.on_link_added:
+                self.on_link_added()
+            return source
+        message = ('Вставьте URL, начинающийся с https:// или http://, либо выберите сохранённую ссылку.'
+                   if source_type == 'link' else 'Выберите канал из списка.')
+        messagebox.showwarning('Внимание', message)
+        return None

@@ -72,7 +72,7 @@ class ResumePolicyTests(unittest.TestCase):
         task.status, task.worker_active = 'paused', True
         self.assertFalse(owner.resume_download(task.task_id))
 
-    def test_download_tab_stops_and_hides_preview_then_restores_it(self):
+    def test_download_tab_hides_preview_until_requested_again(self):
         app = object.__new__(AppWindow)
         app._tab_pages = {'downloads': Mock(), 'channels': Mock()}
         app.preview_panel = Mock()
@@ -88,8 +88,12 @@ class ResumePolicyTests(unittest.TestCase):
         app.preview_panel.winfo_manager.return_value = ''
         app.paned.panes.return_value = []
         app._on_left_tab_changed('channels')
-        app.preview_panel.pack.assert_called_once()
+        app.preview_panel.pack.assert_not_called()
         app.paned.add.assert_called_once_with('right', weight=1)
+        app.recording_panel = Mock(channel_states={})
+        app._show_channel_preview('Channel', 'https://example.test/stream')
+        app.preview_panel.pack.assert_called_once()
+        app.preview_panel.show.assert_called_once_with('Channel', 'https://example.test/stream', None, None)
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')

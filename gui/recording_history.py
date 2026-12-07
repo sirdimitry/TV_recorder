@@ -42,6 +42,12 @@ def format_record(record):
              'Сохранено: '+seconds(session.get('actual_seconds')),
              'Недобор (оценка): '+seconds(session.get('missing_seconds')),
              f"Повторы: {session.get('retries', 0)}; паузы: {session.get('pauses', 0)}"]
+    if session.get('scheduled_start'):
+        lines.insert(2, 'По расписанию: '+date_label(session['scheduled_start'])
+                     +' — '+date_label(session.get('scheduled_end')))
+    if session.get('last_media_at'):
+        lines.insert(5 if session.get('scheduled_start') else 4,
+                     'Последний медиапрогресс: '+date_label(session['last_media_at']))
     if session.get('error'):
         lines.extend(['', 'Причина: '+session['error']])
     for i, part in enumerate(session.get('parts', []), 1):

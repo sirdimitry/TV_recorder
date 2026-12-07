@@ -30,6 +30,8 @@ class RecordingTask:
         self.disk_guard = None
         self.progress_monitor = None
         self.media_seconds = 0.0
+        self.last_media_at = None
+        self.scheduled_start = self.scheduled_end = None
         self.recorded_bytes = 0
         self.connection_state = 'connecting'
         self.is_live = False

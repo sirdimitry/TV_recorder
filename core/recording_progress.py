@@ -1,6 +1,7 @@
 """Read FFmpeg progress without treating repeated heartbeats as media progress."""
 import threading
 import time
+from datetime import datetime
 
 STARTUP_TIMEOUT = 90.0
 STALL_TIMEOUT = 60.0
@@ -18,6 +19,7 @@ class RecordingProgress:
         self.started = time.monotonic()
         self.last_progress = self.started
         self.has_progress = False
+        self.reconnecting = False
         self.last_bytes = 0
         self.last_media_us = 0
         self._done = threading.Event()
@@ -41,15 +43,25 @@ class RecordingProgress:
             if key == 'out_time_us':
                 self.last_media_us = value
                 self.task.media_seconds = value / 1_000_000
+                self.task.last_media_at = datetime.now().isoformat()
+                self.has_progress = True
+                self.reconnecting = False
             else:
                 self.last_bytes = value
                 self.task.recorded_bytes = value
             self.last_progress = now
-            self.has_progress = True
+            if not self.has_progress or self.reconnecting:
+                return
             self.task.connection_state = 'recording'
             if (not self.task.stop_requested and not self.task.is_paused
                     and self.task.phase not in ('stopping', 'finalizing', 'checking')):
                 self.task.phase = 'recording'
+
+    def notice_reconnect(self):
+        with self._lock:
+            self.reconnecting = True
+            if not self.task.is_paused and not self.task.stop_requested:
+                self.task.connection_state = 'reconnecting'
 
     def check(self, now=None):
         now = time.monotonic() if now is None else now
@@ -59,7 +71,7 @@ class RecordingProgress:
                 return False
             elapsed = now - self.last_progress
             timeout = STALL_TIMEOUT if self.has_progress else STARTUP_TIMEOUT
-            state = 'reconnecting' if self.has_progress and elapsed >= 10 else (
+            state = 'reconnecting' if self.reconnecting or (self.has_progress and elapsed >= 5) else (
                 'recording' if self.has_progress else 'connecting')
             self.task.connection_state = state
             return elapsed >= timeout

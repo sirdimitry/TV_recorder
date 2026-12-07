@@ -1,3 +1,8 @@
+## 1.2.1 — 2026-12-02
+
+- Put active recordings first with compact rows and collapse the schedule editor by default.
+- Display media progress and reconnect feedback, and show planned and saved times in recording details.
+
 ## 1.1.59 — 2026-12-01
 
 - Queue archive fragments in Downloads, with per-fragment progress and a tab indicator.

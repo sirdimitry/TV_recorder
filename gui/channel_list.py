@@ -7,6 +7,8 @@ import customtkinter as ctk
 from PIL import Image
 
 from core.checker import StreamChecker, StreamStatus
+from gui.download_list import _elide_text
+from gui.recording_presenter import LABELS, STATE_ACCENT, task_state
 from utils.config import Config
 from utils.icons import get_icon
 from utils.logger import logger
@@ -21,8 +23,8 @@ STATUS_COLOR_MAP = {
 class ChannelList(ctk.CTkFrame):
     """Список каналов: карточки с логотипом, индикатором статуса и действиями."""
 
-    LOGO_SIZE = 38
-    ROW_HEIGHT = 60
+    LOGO_SIZE = 30
+    ROW_HEIGHT = 50
 
     def __init__(self, parent, recorder=None, on_select: Optional[Callable] = None,
                  on_edit: Optional[Callable] = None, on_record: Optional[Callable] = None,
@@ -41,12 +43,12 @@ class ChannelList(ctk.CTkFrame):
         self.checker = StreamChecker()
         self.channel_widgets: Dict[str, dict] = {}
 
-        self._blink_on = True
-        self._record_button_active = set()
+        self._record_button_active = {}
+        self._name_font = ctk.CTkFont(size=12, weight='bold')
         self._setup_ui()
 
         if self.recorder:
-            self._blink_tick()
+            self._refresh_record_badges()
 
     def _setup_ui(self):
         c = self.colors
@@ -90,7 +92,7 @@ class ChannelList(ctk.CTkFrame):
         # Логотип
         logo_label = ctk.CTkLabel(row, text="", width=self.LOGO_SIZE, height=self.LOGO_SIZE,
                                    corner_radius=8, fg_color=c['bg_tertiary'])
-        logo_label.grid(row=0, column=0, padx=(10, 10), pady=8, sticky='ns')
+        logo_label.grid(row=0, column=0, padx=(5, 6), pady=6, sticky='ns')
         logo_label.bind('<Button-1>', lambda e, ch=channel: self._open_preview(ch))
 
         # Индикатор статуса поверх логотипа
@@ -99,24 +101,26 @@ class ChannelList(ctk.CTkFrame):
 
         # Информация
         info_frame = ctk.CTkFrame(row, fg_color='transparent')
-        info_frame.grid(row=0, column=1, sticky='nsew', pady=8)
+        info_frame.grid(row=0, column=1, sticky='nsew', pady=4)
         row.columnconfigure(1, weight=1)
 
-        label_name = ctk.CTkLabel(info_frame, text=name, font=ctk.CTkFont(size=13, weight='bold'),
-                                   text_color=c['text_primary'], anchor='w')
+        label_name = ctk.CTkLabel(info_frame, text=name, font=self._name_font,
+                                   text_color=c['text_primary'], anchor='w', width=1)
         label_name.pack(fill='x', anchor='w')
+        info_frame.bind('<Configure>', lambda event: label_name.configure(
+            text=_elide_text(self._name_font, name, event.width)))
 
-        badge = ctk.CTkLabel(info_frame, text=source_type.upper(), font=ctk.CTkFont(size=9, weight='bold'),
+        badge = ctk.CTkLabel(info_frame, text=source_type.upper(), anchor='w', font=ctk.CTkFont(size=9, weight='bold'),
                               text_color=c['text_secondary'], fg_color=c['bg_tertiary'],
                               corner_radius=5, width=1, height=16)
         badge.pack(anchor='w', pady=(3, 0), ipadx=4)
 
         # Кнопки действий
         actions = ctk.CTkFrame(row, fg_color='transparent')
-        actions.grid(row=0, column=2, padx=(4, 8), pady=8)
+        actions.grid(row=0, column=2, padx=(2, 4), pady=4)
 
         def icon_btn(parent, icon_name, color, tooltip_cmd):
-            return ctk.CTkButton(parent, text="", image=get_icon(icon_name, color, 18), width=34, height=34,
+            return ctk.CTkButton(parent, text="", image=get_icon(icon_name, color, 13), width=24, height=27,
                                   corner_radius=Config.RADIUS_SM, fg_color='transparent',
                                   hover_color=c['bg_active'], command=tooltip_cmd)
 
@@ -134,6 +138,8 @@ class ChannelList(ctk.CTkFrame):
             'logo_label': logo_label,
             'status_dot': status_dot,
             'btn_record': btn_record,
+            'badge': badge,
+            'source_type': source_type.upper(),
             'channel': channel,
         }
 
@@ -211,37 +217,24 @@ class ChannelList(ctk.CTkFrame):
         if not self.recorder:
             return
         c = self.colors
-        active_names = {t.channel_name for t in self.recorder.get_all_tasks() if t.is_recording or t.recovering}
-        changed_names = active_names ^ self._record_button_active
-        self._record_button_active = active_names
-        for name, widgets in self.channel_widgets.items():
-            if name not in changed_names:
+        states = {task.channel_name: task_state(task) for task in self.recorder.get_all_tasks()
+                  if task.is_recording or task.recovering}
+        for name in states.keys() | self._record_button_active.keys():
+            widgets = self.channel_widgets.get(name)
+            state = states.get(name)
+            if not widgets or state == self._record_button_active.get(name):
                 continue
-            btn = widgets['btn_record']
-            if name in active_names:
-                btn.configure(image=get_icon('stop', c['red'], 18), fg_color=c['bg_active'])
-            else:
-                btn.configure(image=get_icon('record', c['red'], 18), fg_color='transparent')
+            color = c[STATE_ACCENT[state]] if state else c['text_secondary']
+            label = {'connecting': 'Связь…', 'reconnecting': 'Повтор…', 'retrying': 'Повтор…'}.get(state)
+            widgets['badge'].configure(text=(label or LABELS[state]) if state else widgets['source_type'],
+                                       text_color=color)
+            widgets['btn_record'].configure(image=get_icon('stop' if state else 'record', c['red'], 13),
+                                            fg_color=c['bg_active'] if state else 'transparent')
+        self._record_button_active = states
 
-    def _blink_tick(self):
-        # Кнопка записи здесь — единственный признак активной записи в
-        # строке (в отличие от gui/recording_panel.py, где слева уже есть
-        # цветная полоска-индикатор состояния — там мигать нечему, полоска
-        # и так заметна). Мигаем только кнопками активных записей, тумблер
-        # общий на все строки — так они мигают синхронно, а не вразнобой.
-        if not self.winfo_exists():
-            return
+    def _refresh_record_badges(self):
         self._refresh_record_buttons()
-        self._blink_on = not self._blink_on
-        if self.recorder:
-            c = self.colors
-            active_names = {t.channel_name for t in self.recorder.get_all_tasks() if t.is_recording or t.recovering}
-            color = c['red'] if self._blink_on else c['bg_active']
-            for name in active_names:
-                widgets = self.channel_widgets.get(name)
-                if widgets:
-                    widgets['btn_record'].configure(image=get_icon('stop', color, 18))
-        self.after(600, self._blink_tick)
+        self.after(500, self._refresh_record_badges)
 
     def _open_preview(self, channel: Dict):
         from core.recorder import Recorder

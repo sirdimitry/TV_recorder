@@ -234,6 +234,7 @@ class LinkInfo:
     # сторона (gui/app_window.py) должна показать error как есть, а не
     # тратить время на открытие браузерного окна.
     skip_browser_fallback: bool = False
+    available_heights: tuple[int, ...] = ()
 
 
 def resolve_link(url: str, timeout: int = 15, target_height: int = TARGET_HEIGHT,
@@ -555,7 +556,8 @@ def _resolve_via_ytdlp(url: str, timeout: int, target_height: int = TARGET_HEIGH
     # верна. Поэтому дальше используем именно эти заголовки, а не свой
     # дефолтный User-Agent.
     return LinkInfo(ok=True, title=title, thumbnail=thumbnail, is_live=is_live, duration=duration,
-                     video_url=video_url, audio_url=audio_url, headers=headers)
+                     video_url=video_url, audio_url=audio_url, headers=headers,
+                     available_heights=_video_heights(info))
 
 
 _ONETV_NEWS_ID_RE = re.compile(
@@ -997,18 +999,17 @@ def _detect_duration(m3u8_body: str, base_url: str, referer: str, timeout: int, 
     return None
 
 
-def list_available_heights(url: str, info: LinkInfo, timeout: int = 10) -> Optional[list]:
-    """Реальный список качеств, которые есть у источника — чтобы диалог
-    добавления загрузки мог честно сказать "доступно только 480p" вместо
-    того, чтобы притворяться, будто дропдаун 360-1080p всегда на что-то
-    влияет. У многих встраиваемых плееров (см. iz.ru/5-tv.ru — вариант
-    _resolve_vipler_embed) на деле только ОДНО качество, выбирать не из
-    чего. Возвращает None, если определить не удалось — тогда UI просто
-    промолчит про доступные качества, а не соврёт про них что-то конкретное.
+def _video_heights(info: dict) -> tuple[int, ...]:
+    formats = info.get('formats') or [info]
+    heights = {fmt.get('height') for fmt in formats
+               if fmt.get('height') and fmt.get('vcodec') != 'none'}
+    return tuple(sorted(heights, reverse=True))
 
-    info — уже посчитанный дефолтным вызовом resolve_link() результат
-    (диалог и так его получает для превью названия/хронометража) — не
-    гоняем сеть повторно там, где достаточно того, что уже есть."""
+
+def list_available_heights(url: str, info: LinkInfo, timeout: int = 10) -> Optional[list]:
+    """Reported source resolutions, or None if they cannot be determined."""
+    if info.available_heights:
+        return list(info.available_heights)
     if YTDLP_AVAILABLE:
         try:
             url = normalize_mail_url(url.strip())
@@ -1021,12 +1022,14 @@ def list_available_heights(url: str, info: LinkInfo, timeout: int = 10) -> Optio
                     pass  # Старую разметку по-прежнему может понимать yt-dlp.
             opts = {'quiet': True, 'no_warnings': True, 'noplaylist': True, 'socket_timeout': timeout}
             with yt_dlp.YoutubeDL(opts) as ydl:
+                from core.yt_dlp_compat import VKIE, OdnoklassnikiIE
+                ydl.add_info_extractor(VKIE(ydl))
+                ydl.add_info_extractor(OdnoklassnikiIE(ydl))
                 yt_info = ydl.extract_info(url, download=False)
             if yt_info:
-                heights = {f.get('height') for f in (yt_info.get('formats') or [])
-                           if f.get('height') and f.get('vcodec') != 'none'}
+                heights = _video_heights(yt_info)
                 if heights:
-                    return sorted(heights, reverse=True)
+                    return list(heights)
         except Exception:
             pass
 

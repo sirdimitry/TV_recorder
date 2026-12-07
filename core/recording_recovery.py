@@ -133,3 +133,12 @@ def pending_recordings():
         except (BlockingIOError, FileNotFoundError):
             continue
     return result
+
+def dismissed_recording_recoveries():
+    return set(Config._read_settings().get('dismissed_recording_recoveries', []))
+
+
+def dismiss_recording_recoveries(markers):
+    dismissed = dismissed_recording_recoveries()
+    dismissed.update(marker.name for marker in markers)
+    Config._write_settings({'dismissed_recording_recoveries': sorted(dismissed)})

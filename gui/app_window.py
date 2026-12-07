@@ -211,18 +211,26 @@ class AppWindow:
         self.root.after(100, self._finish_initialization)
 
     def _offer_recording_recovery(self):
-        from core.recording_recovery import pending_recordings, finalize_recording
-        markers = pending_recordings()
+        from core.recording_recovery import (dismiss_recording_recoveries,
+                                             dismissed_recording_recoveries,
+                                             finalize_recording, pending_recordings)
         # Exclude jobs launched by this instance before the dialog appeared.
         active = {task.recovery_marker for task in self.recorder.get_all_tasks()}
-        markers = [marker for marker in markers if marker not in active]
+        dismissed = dismissed_recording_recoveries()
+        markers = [marker for marker in pending_recordings()
+                   if marker not in active and marker.name not in dismissed]
         if self._closing or not markers:
             return
         if not messagebox.askyesno(
                 "Восстановление записей",
                 f"Найдено незавершённых записей: {len(markers)}.\n"
-                "Собрать доступные фрагменты в MP4? Исходники при ошибке сохранятся.",
+                "Собрать доступные фрагменты в MP4? «Отмена» скрывает это предложение для найденных записей.",
                 parent=self.root):
+            if not self._closing:
+                try:
+                    dismiss_recording_recoveries(markers)
+                except OSError:
+                    logger.exception('Не удалось сохранить отказ от восстановления записей')
             return
 
         def recover():
@@ -496,7 +504,7 @@ class AppWindow:
         self.workspace_tabs = TabStrip(
             self.root, tabs=[('live', 'Эфир и записи', 'tv'), ('archive', 'Архив', 'calendar'),
                              ('links', 'Мои ссылки', 'link'), ('downloads', 'Загрузки', 'download'),
-                             ('qr', 'Поиск QR', 'grid')],
+                             ('qr', 'Поиск кадров и QR', 'grid')],
             command=self._on_workspace_changed, colors=c)
         self.workspace_tabs.pack(fill='x', padx=18, pady=(0, 12))
 
@@ -508,8 +516,7 @@ class AppWindow:
         left_frame = ctk.CTkFrame(paned, fg_color=c['bg_secondary'], corner_radius=Config.RADIUS,
                                   border_width=1, border_color=c['border'])
 
-        self.preview_panel = PreviewPanel(left_frame)
-        self.preview_panel.pack(fill='x', padx=4, pady=(4, 0))
+        self.preview_panel = PreviewPanel(left_frame, on_close=self._hide_channel_preview)
 
         self.tab_pages = ctk.CTkFrame(left_frame, fg_color='transparent')
         self.tab_pages.pack(fill='both', expand=True, padx=4, pady=(0, 4))
@@ -558,22 +565,18 @@ class AppWindow:
 
         paned.add(left_frame, weight=1)
 
-        self.right_paned = ttk.PanedWindow(paned, orient='vertical')
-        right_paned = self.right_paned
+        self.right_paned = right_paned = ctk.CTkFrame(paned, fg_color=c['bg_secondary'])
 
-        schedule_container = ctk.CTkFrame(right_paned, fg_color=c['bg_secondary'], corner_radius=Config.RADIUS,
-                                          border_width=1, border_color=c['border'])
-        self.schedule_panel = SchedulePanel(schedule_container, on_schedule_changed=self._on_schedule_changed,
-                                             on_record_now=self._record_from_schedule_item,
-                                             on_clear_recordings=self._clear_completed_recordings)
-        self.schedule_panel.pack(fill='both', expand=True)
-        right_paned.add(schedule_container, weight=1)
+        self.schedule_panel = SchedulePanel(
+            right_paned, on_schedule_changed=self._on_schedule_changed,
+            on_record_now=self._record_from_schedule_item,
+            on_clear_recordings=self._clear_completed_recordings,
+            on_link_added=lambda: self.link_list.load_links(self.storage.get_links()))
+        self.schedule_panel.pack(side='bottom', fill='x', pady=(6, 0))
 
-        recordings_container = ctk.CTkFrame(right_paned, fg_color=c['bg_secondary'], corner_radius=Config.RADIUS,
-                                             border_width=1, border_color=c['border'])
-        self.recording_panel = RecordingPanel(recordings_container, self.recorder)
+        self.recording_panel = RecordingPanel(right_paned, self.recorder)
         self.recording_panel.pack(fill='both', expand=True)
-        right_paned.add(recordings_container, weight=1)
+        self.recording_panel.on_states_changed = self._update_preview_recording_status
 
         paned.add(right_paned, weight=1)
 
@@ -584,7 +587,9 @@ class AppWindow:
                                       self._open_qr_result)
 
     def _archive_download_added(self, job):
-        self.download_list.add_archive_download(job, self._archive_download_count)
+        self.download_list.add_archive_download(
+            job, self._archive_download_count,
+            lambda: self.archive_panel.controller.download(job.request, job.directory))
         self.workspace_tabs.flash('downloads')
 
     def _archive_download_count(self, count):
@@ -602,7 +607,7 @@ class AppWindow:
             self.qr_panel.pack_forget()
         if key in {'archive', 'qr'}:
             self.paned.pack_forget()
-            self.preview_panel.clear()
+            self._hide_channel_preview()
             self.btn_toolbar_check.pack_forget()
             panel = self.archive_panel if key == 'archive' else self.qr_panel
             panel.pack(fill='both', expand=True, padx=18, pady=(0, 10), before=self.status_bar)
@@ -639,12 +644,9 @@ class AppWindow:
         if page is not None:
             page.tkraise()
         if key == 'downloads':
-            self.preview_panel.clear()
-            self.preview_panel.pack_forget()
+            self._hide_channel_preview()
             self.btn_toolbar_check.pack_forget()
         else:
-            if not self.preview_panel.winfo_manager():
-                self.preview_panel.pack(fill='x', padx=4, pady=(4, 0), before=self.tab_pages)
             if not self.btn_toolbar_check.winfo_manager():
                 self.btn_toolbar_check.pack(side='right', padx=(6, 0))
             self.btn_toolbar_check.configure(
@@ -672,9 +674,18 @@ class AppWindow:
         logger.info(f"Выбран {'канал' if source_type == 'channel' else 'ссылка'}: {name}")
         self.schedule_panel.preselect_source(source_type, name)
 
+    def _update_preview_recording_status(self, states):
+        self.preview_panel.update_recording_status(states)
+
+    def _hide_channel_preview(self):
+        self.preview_panel.clear()
+        self.preview_panel.pack_forget()
+
     def _show_channel_preview(self, name: str, url: str, headers: Optional[Dict] = None,
                                audio_url: Optional[str] = None):
+        self.preview_panel.pack(fill='x', padx=4, pady=(4, 0), before=self.tab_pages)
         self.preview_panel.show(name, url, headers, audio_url)
+        self._update_preview_recording_status(self.recording_panel.channel_states)
 
     def _on_schedule_changed(self):
         self.scheduler.reload_schedules()
@@ -1490,7 +1501,12 @@ class AppWindow:
             try:
                 vpn_active, internet_available = self._network_results.get_nowait()
                 self.status_bar.update_vpn_status(vpn_active)
-                self.status_bar.update_net_status(internet_available)
+                now = time.monotonic()
+                receiving_download = any(
+                    task.status == 'downloading' and task.downloaded_bytes
+                    and now - task.last_activity < 10
+                    for task in self.downloader.get_all_downloads())
+                self.status_bar.update_net_status(internet_available, receiving_download=receiving_download)
             except Empty:
                 pass
             if self._network_monitor_running:

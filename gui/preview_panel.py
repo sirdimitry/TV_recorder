@@ -25,7 +25,7 @@ IMG_SIZE = (260, 146)
 
 
 class PreviewPanel(ctk.CTkFrame):
-    def __init__(self, parent, *, image_size=IMG_SIZE, contain_image=False):
+    def __init__(self, parent, *, image_size=IMG_SIZE, contain_image=False, on_close=None):
         c = Config.COLORS
         super().__init__(parent, fg_color=c['bg_secondary'], corner_radius=Config.RADIUS_SM)
         self._image_size = image_size
@@ -66,8 +66,12 @@ class PreviewPanel(ctk.CTkFrame):
         # звук нужно кликом по самой картинке (см. image_lbl ниже). Спрятан,
         # пока прослушивание не включено.
         self.listen_icon = ctk.CTkLabel(header, text="", image=get_icon('volume', c['accent'], 14))
+        if on_close:
+            ctk.CTkButton(header, text='×', width=24, height=24, command=on_close).pack(side='right')
         self.status_lbl = ctk.CTkLabel(header, text="", font=ctk.CTkFont(size=10), text_color=c['text_muted'])
         self.status_lbl.pack(side='right', padx=(0, 6))
+
+        self.recording_badge = ctk.CTkLabel(header, text='', font=ctk.CTkFont(size=10, weight='bold'))
 
         self.image_lbl = ctk.CTkLabel(
             self, text="Клик по логотипу канала\nпокажет, что там сейчас",
@@ -87,6 +91,16 @@ class PreviewPanel(ctk.CTkFrame):
         self.audio_status_lbl = ctk.CTkLabel(self, text="", font=ctk.CTkFont(size=9), text_color=c['text_muted'])
         self.audio_status_lbl.pack(padx=10, pady=(0, 8), anchor='w')
         self._poll_id = self.after(round(1000 / FPS), self._poll_frame)
+
+    def update_recording_status(self, states):
+        from gui.recording_presenter import LABELS, STATE_ACCENT
+        state = states.get(self._preview_name) if self._url else None
+        if state is None:
+            self.recording_badge.pack_forget()
+            return
+        text = 'Идёт запись' if state == 'recording' else f'Запись · {LABELS[state].lower()}'
+        self.recording_badge.configure(text=text, text_color=Config.COLORS[STATE_ACCENT[state]])
+        self.recording_badge.pack(side='right', padx=(0, 6), before=self.status_lbl)
 
     def show(self, name: str, url: str, headers: Optional[dict] = None, audio_url: Optional[str] = None,
              start_offset: float = 0, duration_limit: Optional[float] = None):
@@ -251,6 +265,7 @@ class PreviewPanel(ctk.CTkFrame):
         self._frame_count = 0
         self.playback_seconds = None
         self.status_lbl.configure(text='')
+        self.recording_badge.pack_forget()
         self.image_lbl.configure(image=None, text=message)
 
     def set_audio_enabled(self, enabled: bool):

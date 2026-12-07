@@ -14,6 +14,7 @@ core/link_resolver.py): пользователь сам открывает та�
 import re
 import subprocess
 from typing import Optional, Tuple
+from utils.video_format import FIT_16_9
 
 TARGET_HEIGHT = 720
 BITRATE = "4M"
@@ -86,7 +87,7 @@ def build_screen_capture_cmd(output_path: str, screen_index: int,
     if crop:
         x, y, w, h = crop
         vf.append(f'crop={w}:{h}:{x}:{y}')
-    vf.append(f'scale=-2:{TARGET_HEIGHT}')
+    vf.extend((f'scale=-2:{TARGET_HEIGHT}', FIT_16_9))
     cmd = [
         'ffmpeg', '-y',
         '-f', 'avfoundation', '-framerate', str(framerate), '-i', input_spec,
@@ -133,12 +134,12 @@ def build_timestretch_cmd(input_path: str, output_path: str, speed_factor: float
     только темп."""
     if has_audio:
         filter_complex = (
-            f'[0:v]setpts={speed_factor}*PTS[v];'
+            f'[0:v]setpts={speed_factor}*PTS,{FIT_16_9}[v];'
             f'[0:a]{_chained_atempo(1.0 / speed_factor)}[a]'
         )
         maps = ['-map', '[v]', '-map', '[a]']
     else:
-        filter_complex = f'[0:v]setpts={speed_factor}*PTS[v]'
+        filter_complex = f'[0:v]setpts={speed_factor}*PTS,{FIT_16_9}[v]'
         maps = ['-map', '[v]']
     cmd = [
         'ffmpeg', '-y', '-i', input_path,

@@ -102,6 +102,8 @@ class Recorder:
                         state=state, started_at=task.started_at.isoformat() if task.started_at else None,
                         finished_at=task.finished_at.isoformat() if task.finished_at else None,
                         output_path=task.output_path, capture_path=str(task.capture_path) if task.capture_path else None,
+                        scheduled_start=task.scheduled_start, scheduled_end=task.scheduled_end,
+                        last_media_at=task.last_media_at,
                         expected_seconds=expected, actual_seconds=actual,
                         missing_seconds=missing, expected_audio=task.expected_audio,
                         retries=task.retry_count, pauses=task.pause_count, parts=parts,
@@ -379,7 +381,8 @@ class Recorder:
                        is_live_channel: bool = False,
                        expect_audio: Optional[bool] = None,
                        expected_duration_seconds: Optional[float] = None,
-                       prepared_stream_url: Optional[str] = None) -> str:
+                       prepared_stream_url: Optional[str] = None,
+                       scheduled_start: Optional[datetime] = None) -> str:
         with self._lock:
             if self._closing:
                 logger.warning(f"Recorder: запуск '{channel_name}' отклонён — приложение закрывается")
@@ -529,6 +532,9 @@ class Recorder:
         task.content_expected_duration = expected_duration_seconds or duration_limit_seconds
         task.source_stream_url = source_stream_url
         task.deadline = start_deadline_timestamp
+        if scheduled_start is not None and task.deadline is not None:
+            task.scheduled_start = scheduled_start.isoformat()
+            task.scheduled_end = datetime.fromtimestamp(task.deadline).isoformat()
         if is_live_channel and duration_limit_seconds and task.deadline is None:
             task.deadline = time.time() + duration_limit_seconds
         if not self._check_output_directory(output_file):
@@ -584,7 +590,8 @@ class Recorder:
     def start_browser_recording(self, channel_name: str, url: str, output_path: str,
                                  source: str = "manual", on_complete: Optional[Callable] = None,
                                  speed_factor: Optional[float] = None,
-                                 start_deadline_timestamp: Optional[float] = None) -> str:
+                                 start_deadline_timestamp: Optional[float] = None,
+                                 scheduled_start: Optional[datetime] = None) -> str:
         """Запись через захват экрана: открывает ссылку в отдельном окне-браузере
         и параллельно пишет экран через ffmpeg/avfoundation — для сайтов, чью
         прямую ссылку на поток получить не удалось (core/link_resolver.py).
@@ -693,6 +700,9 @@ class Recorder:
         task.on_complete = on_complete
         task.is_screen_capture = True
         task.deadline = start_deadline_timestamp
+        if scheduled_start is not None and task.deadline is not None:
+            task.scheduled_start = scheduled_start.isoformat()
+            task.scheduled_end = datetime.fromtimestamp(task.deadline).isoformat()
         task.browser_proc = browser_proc
         # Растяжку по времени (см. _timestretch_task_output) включаем
         # ТОЛЬКО если ускорение подтверждено — иначе запись, реально
@@ -1098,6 +1108,8 @@ class Recorder:
             try:
                 for line in task.process.stderr:
                     stderr_tail.append(line)
+                    if task.progress_monitor and b'Will reconnect' in line:
+                        task.progress_monitor.notice_reconnect()
             except (OSError, ValueError):
                 pass
 

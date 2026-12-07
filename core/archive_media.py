@@ -5,6 +5,8 @@ import socket
 import time
 from pathlib import Path
 
+from utils.video_format import FIT_16_9
+
 
 class ArchiveCanceled(Exception):
     pass
@@ -77,15 +79,22 @@ async def _encode(cmd, duration, progress):
 
 
 async def _run_auto_video(inputs, outputs, *, duration, progress):
-    # Same exact trim as srch-dwnld; VideoToolbox first on Apple Silicon,
-    # then software H.264 if a source cannot be encoded in hardware.
-    for codec in (['-c:v', 'h264_videotoolbox', '-b:v', '5000k'],
-                  ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20']):
-        try:
-            await _encode([*inputs, '-progress', 'pipe:1', '-nostats', *codec, *outputs], duration, progress)
-            return
-        except ArchiveCanceled:
-            raise
-        except RuntimeError:
-            if codec[1] == 'libx264':
-                raise
+    # A successful VideoToolbox exit can still leave undecodable H.264
+    # packets in the MP4. Encode archive exports with software H.264.
+    await _encode([*inputs, '-progress', 'pipe:1', '-nostats', '-vf', FIT_16_9,
+                   '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18',
+                   '-pix_fmt', 'yuv420p', *outputs], duration, progress)
+    progress.stage = 'Проверка MP4'
+    proc = await asyncio.create_subprocess_exec(
+        'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', str(outputs[-1]),
+        '-map', '0:v:0', '-frames:v', '12', '-f', 'null', '-',
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    try:
+        _, error = await asyncio.wait_for(proc.communicate(), 20)
+        if proc.returncode:
+            raise RuntimeError('Не удалось декодировать сохранённое видео: '
+                               + error.decode(errors='replace')[-350:])
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()

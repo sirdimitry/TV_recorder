@@ -19,6 +19,7 @@ from PIL import Image
 from core.archive_controller import session_for
 from core.tv_archive import ArchiveRequest, BASE_URL, DEFAULT_UA, MOSCOW
 from core.media_probe import probe_media
+from utils.video_format import FIT_16_9
 from utils.logger import logger
 
 LOCAL_QR_WORKERS = 4
@@ -42,7 +43,7 @@ def clip_bounds(match, duration):
     return max(timedelta(), match.start - padding), min(duration, match.end + padding)
 
 
-def export_clip(source, destination, start, end):
+def export_clip(source, destination, start, end, *, video_filter=FIT_16_9):
     source, destination = Path(source).resolve(), Path(destination).resolve()
     if source == destination or (destination.exists() and source.samefile(destination)):
         raise ValueError('Выбери другое имя для фрагмента.')
@@ -51,7 +52,7 @@ def export_clip(source, destination, start, end):
         result = subprocess.run(
             ['ffmpeg', '-nostdin', '-v', 'error', '-ss', str(start.total_seconds()), '-i', str(source),
              '-t', str((end-start).total_seconds()), '-map', '0:v:0', '-map', '0:a?',
-             '-c:v', 'libx264', '-preset', 'fast', '-crf', '18', '-pix_fmt', 'yuv420p',
+             '-vf', video_filter, '-c:v', 'libx264', '-preset', 'fast', '-crf', '18', '-pix_fmt', 'yuv420p',
              '-c:a', 'aac', '-movflags', '+faststart', str(temporary)],
             capture_output=True, text=True, timeout=max(120, (end-start).total_seconds()*5))
         if result.returncode or not probe_media(temporary).has_video:

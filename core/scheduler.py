@@ -290,6 +290,8 @@ class RecordingScheduler:
         logger.info(f"Предварительная проверка: {name} ({source_type})")
         self._notify_status(index, 'checking')
 
+        window = self._active_window(schedule_item, deadline - timedelta(microseconds=1))
+        scheduled_start = window[0] if window else None
         extra_headers = None
         if source_type == 'link':
             info = resolve_link(target.get('url', ''))
@@ -318,6 +320,7 @@ class RecordingScheduler:
                     output_path=str(output_path),
                     source='schedule',
                     start_deadline_timestamp=deadline.timestamp(),
+                    scheduled_start=scheduled_start,
                     on_complete=lambda success, n, path, early, result, idx=index:
                         self._on_recording_complete(success, n, path, early, result, idx,
                                                     schedule_item=schedule_item, retry_allowed=False),
@@ -346,7 +349,6 @@ class RecordingScheduler:
             return
 
         prepared_url = None
-        window = self._active_window(schedule_item, deadline - timedelta(microseconds=1))
         if source_type == 'channel' and window:
             key = (video_url, tuple(sorted(extra_headers.items())), window[0])
             with self._lock:
@@ -370,6 +372,7 @@ class RecordingScheduler:
             extra_headers=extra_headers,
             duration_limit_seconds=remaining if source_type == 'link' else None,
             start_deadline_timestamp=deadline.timestamp(),
+            scheduled_start=scheduled_start,
             is_live_channel=(source_type != 'link'),
             prepared_stream_url=prepared_url,
             expect_audio=target.get('expect_audio', True) if source_type != 'link' else bool(audio_url),

@@ -20,7 +20,9 @@ from utils.icons import get_icon
 from utils.logger import logger
 
 
-from gui.recording_presenter import STATE_ACCENT, task_state, card_model, visible_tasks, summary_label
+from gui.recording_presenter import (STATE_ACCENT, card_model, summary_label, task_active,
+                                     task_state, visible_tasks)
+from utils.timecode import format_clip_time
 
 
 class RecordingPanel(ctk.CTkFrame):
@@ -36,6 +38,9 @@ class RecordingPanel(ctk.CTkFrame):
         self.empty_label: Optional[ctk.CTkLabel] = None
         self._refresh_requested = threading.Event()
         self._connecting_channels = set()
+        self.channel_states = {}
+        self.on_states_changed = None
+        self._row_order = []
         self._view = 'list'
         self._view_generation = 0
         self._filter = 'Все'
@@ -147,6 +152,8 @@ class RecordingPanel(ctk.CTkFrame):
         fallback = dict(session=dict(name=task.channel_name, state=task_state(task),
             output_path=task.output_path, expected_seconds=task.expected_seconds,
             actual_seconds=task.actual_seconds, missing_seconds=task.missing_seconds,
+            scheduled_start=task.scheduled_start, scheduled_end=task.scheduled_end,
+            last_media_at=task.last_media_at,
             retries=task.retry_count, pauses=task.pause_count, parts=list(task.parts),
             error=task.error_message or task.storage_warning or task.storage_error), events=[])
         def read():
@@ -178,8 +185,9 @@ class RecordingPanel(ctk.CTkFrame):
         c = self.colors
         header = ctk.CTkFrame(self, fg_color='transparent')
         header.pack(fill='x', padx=12, pady=(10, 4))
-        ctk.CTkLabel(header, text='ЗАПИСИ', font=ctk.CTkFont(size=12, weight='bold'),
-                     text_color=c['text_secondary']).pack(side='left')
+        self.title_label = ctk.CTkLabel(header, text='ЗАПИСИ', font=ctk.CTkFont(size=12, weight='bold'),
+                     text_color=c['text_secondary'])
+        self.title_label.pack(side='left')
         ctk.CTkButton(header, text='История', width=74, height=28, command=self._open_history).pack(side='right', padx=(5, 0))
         ctk.CTkButton(header, text='Монитор', width=82, height=28, command=self._open_monitor).pack(side='right')
         self.count_label = ctk.CTkLabel(self, text='', anchor='w', font=ctk.CTkFont(size=10), text_color=c['text_muted'])
@@ -212,13 +220,23 @@ class RecordingPanel(ctk.CTkFrame):
 
     def refresh(self):
         tasks = self.recorder.get_all_tasks()
+        states = {task.channel_name: task_state(task) for task in tasks if task_active(task)}
+        for name in self._connecting_channels:
+            states.setdefault(name, 'connecting')
+        if states != self.channel_states:
+            self.channel_states = states
+            if self.on_states_changed:
+                self.on_states_changed(states)
+        recording = sum(state == 'recording' for state in states.values())
+        self.title_label.configure(text=f'ИДЁТ ЗАПИСЬ · {recording}' if recording else 'ЗАПИСИ',
+                                   text_color=self.colors['red' if recording else 'text_secondary'])
         summary = summary_label(tasks)
         if self._connecting_channels:
             summary += f'  ·  Подключение: {len(self._connecting_channels)}'
         self.count_label.configure(text=summary)
         if self._view != 'list':
             return
-        tasks = visible_tasks(tasks, self._filter)
+        tasks = sorted(visible_tasks(tasks, self._filter), key=lambda task: not task_active(task))
         current_ids = {task.task_id for task in tasks}
         for tid in list(self.task_widgets):
             if tid not in current_ids:
@@ -236,33 +254,45 @@ class RecordingPanel(ctk.CTkFrame):
             if task.task_id not in self.task_widgets:
                 self._add_task_row(task)
             self._render_task(task, self.task_widgets[task.task_id])
+        order = [task.task_id for task in tasks]
+        if order != self._row_order:
+            for task_id in order:
+                row = self.task_widgets[task_id]['row']
+                row.pack_forget()
+                row.pack(fill='x', pady=2, padx=2)
+            self._row_order = order
+            self.list_frame._parent_canvas.yview_moveto(0)
 
     def _task_state(self, task):
         return task_state(task)
 
     def _render_task(self, task, widgets):
         model = card_model(task)
-        fingerprint = (tuple(model.items()), task.format_elapsed_time(), task.format_clip_range() or task.format_recording_period())
+        active = task_active(task)
+        if model['state'] == 'connecting':
+            timer = 'Ожидание ' + task.format_elapsed_time()
+        elif active:
+            saved = sum(part.get('container_duration') or 0 for part in task.parts
+                        if part.get('status') in ('completed', 'partial'))
+            timer = format_clip_time(int(saved + max(0, task.media_seconds)))
+        else:
+            timer = task.format_elapsed_time()
+        status = model['label']
+        if not active and task.missing_seconds and task.missing_seconds >= .1:
+            status += f' · −{task.missing_seconds:.1f} с'
+        fingerprint = (model['state'], status, timer, *(model[key] for key in
+                        ('can_pause', 'can_stop', 'can_open', 'can_remove', 'can_merge')))
         if widgets.get('fingerprint') == fingerprint:
             return
         widgets['fingerprint'] = fingerprint
         c = self.colors
-        widgets['timer'].configure(text=fingerprint[1])
-        widgets['period'].configure(text=fingerprint[2])
-        widgets['result'].configure(text=model['label'], text_color=c[model['color']])
+        widgets['timer'].configure(text=timer)
+        widgets['result'].configure(text=status, text_color=c[model['color']])
         widgets['accent_bar'].configure(fg_color=c[model['color']])
-        widgets['metrics'].configure(text=model['metrics'])
-        disk_color = c['text_muted'] if model['disk_color']=='muted' else c[model['disk_color']]
-        widgets['disk'].configure(text=model['disk'], text_color=disk_color)
-        widgets['message'].configure(text=model['reason'], text_color=c['red'] if model['disk_color']=='red' else c['yellow'])
-        if model['reason']:
-            widgets['message'].grid()
-        else:
-            widgets['message'].grid_remove()
         widgets['btn_pause'].configure(text='▶' if task.is_paused else 'Ⅱ')
         for column, (button, permission) in enumerate((
             ('btn_pause', 'can_pause'), ('btn_stop', 'can_stop'), ('btn_open', 'can_open'),
-            ('btn_info', None), ('btn_merge', 'can_merge'), ('btn_del', 'can_remove'),
+            ('btn_folder', 'can_open'), ('btn_info', None), ('btn_merge', 'can_merge'), ('btn_del', 'can_remove'),
         )):
             if permission is None or model[permission]:
                 widgets[button].grid(row=0, column=column, padx=1, pady=1)
@@ -276,8 +306,7 @@ class RecordingPanel(ctk.CTkFrame):
                               width=34, height=34, corner_radius=Config.RADIUS_SM, fg_color='transparent',
                               hover_color=c['bg_active'], command=command)
 
-    ROW_HEIGHT = 56
-    THUMB_SIZE = (58, 40)  # шире квадрата — снимок 16:9 обрезается меньше
+    THUMB_SIZE = (24, 20)  # шире квадрата — снимок 16:9 обрезается меньше
 
     def _load_task_logo(self, channel_name: str, logo_lbl: ctk.CTkLabel):
         from utils.logo_cache import LogoCache
@@ -344,76 +373,59 @@ class RecordingPanel(ctk.CTkFrame):
     def _add_task_row(self, task):
         c = self.colors
         row = ctk.CTkFrame(self.list_frame, fg_color=c['bg_secondary'], corner_radius=10)
-        row.pack(fill='x', pady=4, padx=2)
+        row.pack(fill='x', pady=2, padx=2)
         row.grid_columnconfigure(2, weight=1)
-        accent = ctk.CTkFrame(row, width=3, fg_color=c['accent'], corner_radius=2)
-        accent.grid(row=0, column=0, rowspan=5, sticky='ns', padx=(0, 8), pady=8)
-        logo = ctk.CTkLabel(row, text='', width=48, height=34, image=get_icon('tv', c['text_muted'], 20))
-        logo.grid(row=0, column=1, rowspan=2, sticky='nw', padx=(0, 8), pady=10)
+        accent = ctk.CTkFrame(row, width=3, height=1, fg_color=c['accent'], corner_radius=2)
+        accent.grid(row=0, column=0, sticky='ns', padx=(0, 6), pady=3)
+        logo = ctk.CTkLabel(row, text='', width=24, height=30, image=get_icon('tv', c['text_muted'], 16))
+        logo.grid(row=0, column=1, sticky='w', padx=(0, 6))
         self._load_task_logo(task.channel_name, logo)
         title = ctk.CTkFrame(row, fg_color='transparent')
-        title.grid(row=0, column=2, sticky='ew', pady=(8, 0))
+        title.grid(row=0, column=2, sticky='ew')
         title.grid_columnconfigure(0, weight=1)
         name = ctk.CTkLabel(title, text=task.channel_name, font=self._name_font, anchor='w', width=1)
         name.grid(row=0, column=0, sticky='ew')
         timer = ctk.CTkLabel(title, text='', font=('Menlo', 11), width=68, anchor='e', text_color=c['accent'])
-        timer.grid(row=0, column=1, padx=(6, 0))
-        status = ctk.CTkLabel(row, text='', font=ctk.CTkFont(size=11, weight='bold'), anchor='w')
-        status.grid(row=1, column=2, sticky='ew', pady=(0, 3))
+        timer.grid(row=0, column=2, padx=(6, 0))
+        status = ctk.CTkLabel(title, text='', font=ctk.CTkFont(size=11, weight='bold'), anchor='w')
+        status.grid(row=0, column=1, sticky='e', padx=(6, 0))
         status.configure(cursor='hand2')
         status.bind('<Button-1>', lambda event, item=task: self._show_task_details(item))
         actions = ctk.CTkFrame(row, fg_color='transparent')
-        actions.grid(row=0, column=3, rowspan=3, sticky='ne', padx=8, pady=8)
+        actions.grid(row=0, column=3, sticky='e', padx=5, pady=2)
         def button(text, command, icon=None):
             item = ctk.CTkButton(actions, text=text, image=get_icon(icon, c['text_secondary'], 14) if icon else None,
-                                width=28, height=26, corner_radius=6, fg_color=c['bg_tertiary'],
+                                width=26, height=24, corner_radius=6, fg_color=c['bg_tertiary'],
                                 hover_color=c['bg_hover'], command=command)
             return item
         pause = button('Ⅱ', lambda: self._toggle_pause(task))
-        stop = button('', lambda: self._stop_task(task), 'stop')
+        stop = button('Стоп', lambda: self._stop_task(task))
+        stop.configure(width=42)
         delete = button('×', lambda: self._remove_task(task))
         folder = button('', lambda: self._open_file(task), 'folder')
+        play = button('Открыть MP4', lambda: self._open_file(task, reveal=False))
+        play.configure(width=80)
         details = button('i', lambda: self._show_task_details(task))
         merge = ctk.CTkButton(actions, text='Объединить', width=88, height=26,
                               command=lambda: self._merge_parts(task))
-        metrics = ctk.CTkLabel(row, text='', font=ctk.CTkFont(size=10), anchor='w', justify='left', text_color=c['text_secondary'])
-        metrics.grid(row=2, column=2, sticky='ew', pady=(1, 2))
-        period = ctk.CTkLabel(row, text='', font=ctk.CTkFont(size=10), anchor='w', text_color=c['text_muted'])
-        period.grid(row=3, column=2, columnspan=2, sticky='ew', pady=(0, 2), padx=(0, 8))
-        disk = ctk.CTkLabel(row, text='', font=ctk.CTkFont(size=10), anchor='w')
-        disk.grid(row=4, column=2, columnspan=2, sticky='ew', pady=(0, 5), padx=(0, 8))
-        message = ctk.CTkLabel(row, text='', font=ctk.CTkFont(size=10), anchor='w', justify='left', wraplength=300)
-        message.grid(row=5, column=1, columnspan=3, sticky='ew', padx=(0, 10), pady=(0, 8))
         self.task_widgets[task.task_id] = dict(row=row, title=title, name_lbl=name, full_name=task.channel_name,
             logo_lbl=logo, timer=timer, result=status, accent_bar=accent, actions=actions,
-            metrics=metrics, period=period, disk=disk, message=message,
-            btn_pause=pause, btn_stop=stop, btn_del=delete, btn_open=folder, btn_info=details, btn_merge=merge)
+            btn_pause=pause, btn_stop=stop, btn_del=delete, btn_open=play, btn_folder=folder,
+            btn_info=details, btn_merge=merge)
         row.bind('<Configure>', lambda event, tid=task.task_id: self._update_name_width(tid))
 
     def _update_name_width(self, task_id):
         widgets = self.task_widgets.get(task_id)
         if not widgets:
             return
-        width = widgets['title'].winfo_width()
-        row_width = widgets['row'].winfo_width()
+        title = widgets['title']
+        width = title.winfo_width()
         if width > 1:
-            available = max(20, width-80)
-            widgets['name_lbl'].configure(text=_elide_text(self._name_font, widgets['full_name'], available))
-            widgets['metrics'].configure(wraplength=max(80, width))
-        widgets['message'].configure(wraplength=max(120, row_width-35))
-
-    def _reveal_new_row(self, row: ctk.CTkFrame):
-        """Прокручивает список к только что появившейся строке и на секунду
-        подсвечивает её — чтобы было заметно, что запись правда началась."""
-        try:
-            self.list_frame._parent_canvas.update_idletasks()
-            self.list_frame._parent_canvas.yview_moveto(1.0)
-        except Exception:
-            pass
-
-        c = self.colors
-        row.configure(fg_color=c['accent'])
-        self.after(700, lambda: row.winfo_exists() and row.configure(fg_color=c['bg_secondary']))
+            available = max(20, width - sum(widgets[key].winfo_reqwidth()
+                                           for key in ('timer', 'result')) - 14)
+            name = _elide_text(self._name_font, widgets['full_name'], available)
+            if widgets['name_lbl'].cget('text') != name:
+                widgets['name_lbl'].configure(text=name)
 
     def _toggle_pause(self, task: RecordingTask):
         self.recorder.pause_recording(task.task_id)
@@ -436,7 +448,7 @@ class RecordingPanel(ctk.CTkFrame):
                     self.after(0, lambda: self.show_notice('Единый файл сохранён. Исходные части оставлены.', 'green'))
         threading.Thread(target=worker, daemon=False, name='RecordingPartsMerge').start()
 
-    def _open_file(self, task: RecordingTask):
+    def _open_file(self, task: RecordingTask, *, reveal=True):
         try:
             file_path = self._find_recording_file(task.output_path)
             if not file_path:
@@ -447,14 +459,15 @@ class RecordingPanel(ctk.CTkFrame):
                 logger.error(f"RecordingPanel: file not found: {task.output_path}")
                 return
             if platform.system() == 'Darwin':
-                subprocess.Popen(['open', '-R', str(file_path)])
+                subprocess.Popen(['open', *(['-R'] if reveal else []), str(file_path)])
             elif platform.system() == 'Windows':
-                subprocess.Popen(['explorer', '/select,', os.path.normpath(str(file_path))])
+                subprocess.Popen(['explorer', '/select,', os.path.normpath(str(file_path))] if reveal
+                                 else ['explorer', os.path.normpath(str(file_path))])
             else:
-                subprocess.Popen(['xdg-open', os.path.dirname(str(file_path))])
+                subprocess.Popen(['xdg-open', str(file_path.parent if reveal else file_path)])
             logger.info(f"RecordingPanel: file revealed: {file_path}")
         except Exception as e:
-            messagebox.showerror("Ошибка", f"Не удалось открыть папку с файлом:\n{e}")
+            messagebox.showerror("Ошибка", f"Не удалось открыть файл:\n{e}")
 
     @staticmethod
     def _find_recording_file(output_path: str):

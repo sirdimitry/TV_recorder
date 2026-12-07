@@ -46,7 +46,12 @@ class StatusBar(ctk.CTkFrame):
         self.vpn_icon.configure(image=get_icon('shield', color, 12))
         self.vpn_label.configure(text="VPN подключен" if active else "VPN отключен")
 
-    def update_net_status(self, connected: bool):
-        color = self.colors['green'] if connected else self.colors['red']
-        self.net_icon.configure(image=get_icon('wifi', color, 12))
-        self.net_label.configure(text="Интернет доступен" if connected else "Нет интернета")
+    def update_net_status(self, connected: bool, *, receiving_download: bool = False):
+        if receiving_download:
+            text, color = 'Источник загрузки отвечает', 'green'
+        elif connected:
+            text, color = 'Интернет доступен', 'green'
+        else:
+            text, color = 'Проверочные серверы не ответили', 'yellow'
+        self.net_icon.configure(image=get_icon('wifi', self.colors[color], 12))
+        self.net_label.configure(text=text)

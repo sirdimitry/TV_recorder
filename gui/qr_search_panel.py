@@ -19,6 +19,7 @@ from core.qr_search import QRDecoder, QRScanner, clip_bounds, export_clip
 from core.recorder import Recorder
 from core.tv_archive import MOSCOW
 from gui.archive_panel import PROVIDERS, STAMP
+from gui.frame_search_panel import FrameSearchPanel
 from utils.config import Config
 from utils.tk_helpers import bind_cyrillic_layout_shortcuts
 
@@ -29,6 +30,39 @@ ZONE_NAMES = ('Верх слева', 'Верх по центру', 'Верх с�
 
 
 class QRSearchPanel(ctk.CTkFrame):
+    def __init__(self, parent, archive_controller, storage, open_archive):
+        super().__init__(parent, fg_color='transparent')
+        c = Config.COLORS
+        tabs = ctk.CTkSegmentedButton(
+            self, values=['По кадрам', 'Поиск QR'], command=self.show_mode,
+            fg_color=c['bg_secondary'], unselected_color=c['bg_tertiary'],
+            unselected_hover_color=c['bg_hover'], selected_color=c['bg_active'],
+            selected_hover_color=c['bg_hover'], text_color=c['text_primary'])
+        tabs.pack(anchor='w', pady=(0, 8))
+        self.frames = FrameSearchPanel(self)
+        self.qr = QRControls(self, archive_controller, storage, open_archive)
+        tabs.set('Поиск QR')
+        self.show_mode('Поиск QR')
+
+    def show_mode(self, mode):
+        self.qr.pack_forget()
+        self.frames.pack_forget()
+        panel = self.frames if mode == 'По кадрам' else self.qr
+        panel.pack(fill='both', expand=True)
+
+    def refresh_channels(self):
+        self.qr.refresh_channels()
+
+    def begin_shutdown(self):
+        self.frames.begin_shutdown()
+        self.qr.begin_shutdown()
+
+    def shutdown(self):
+        self.qr.shutdown()
+        self.frames.shutdown()
+
+
+class QRControls(ctk.CTkFrame):
     def __init__(self, parent, archive_controller, storage, open_archive):
         super().__init__(parent, fg_color='transparent')
         self.colors = Config.COLORS
