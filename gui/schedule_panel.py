@@ -82,6 +82,8 @@ class SchedulePanel(ctk.CTkFrame):
         self.colors = Config.COLORS
         self.storage = Storage()
         self.on_schedule_changed = on_schedule_changed
+        self.news_rows = {}
+        self.open_news_job = None
         self.on_record_now = on_record_now
         self.on_clear_recordings = on_clear_recordings
         self.on_link_added = on_link_added
@@ -258,6 +260,7 @@ class SchedulePanel(ctk.CTkFrame):
 
         self.tree.bind('<<TreeviewSelect>>', self._on_tree_select)
         self.tree.bind('<Button-1>', self._on_tree_click, add='+')
+        self.tree.bind('<Double-1>', self._open_news_row, add='+')
 
     def _toggle_form(self):
         if self.form_frame.winfo_manager():
@@ -374,6 +377,45 @@ class SchedulePanel(ctk.CTkFrame):
                 active_str,
                 self._format_status(self.run_status.get(i))
             ))
+
+        self._render_news_rows()
+
+    def set_news_jobs(self, jobs):
+        from core.tv_news import CHANNEL_NAMES, times
+        rows = {}
+        for job in jobs:
+            scheduled = job['state'] in {'planned', 'waiting'}
+            needs_attention = job['state'] in {'Ошибка', 'Частично'} and job.get('destination') in {'live', 'schedule'}
+            live_status = {'starting': 'Подключение…', 'recording': 'Запись'}.get(job['state'])
+            if not (scheduled or live_status or needs_attention):
+                continue
+            start, end = times(job)
+            label = f"{CHANNEL_NAMES[job['channel']]} · {job['title'] or 'Теленовости'}"
+            stop = end.strftime('%H:%M') if end else '—'
+            if end and end.date() != start.date():
+                stop = end.strftime('%d.%m %H:%M')
+            rows['news:'+job['id']] = (label, 'Новости', f'{start:%H:%M} — {stop} МСК',
+                                      start.strftime('%d.%m.%Y'), '✓' if scheduled or live_status else '—',
+                                      job.get('error') or live_status or 'Ожидает запуска')
+        if rows != self.news_rows:
+            for row in self.news_rows.keys()-rows.keys():
+                if self.tree.exists(row):
+                    self.tree.delete(row)
+            self.news_rows = rows
+            self._render_news_rows()
+
+    def _render_news_rows(self):
+        for row, values in self.news_rows.items():
+            if self.tree.exists(row):
+                self.tree.item(row, values=values)
+            else:
+                self.tree.insert('', 'end', iid=row, values=values)
+
+    def _open_news_row(self, event):
+        row = self.tree.identify_row(event.y)
+        if row.startswith('news:') and self.open_news_job:
+            self.open_news_job(row.split(':', 1)[1])
+            return 'break'
 
     @staticmethod
     def _format_status(status: Optional[str]) -> str:
@@ -563,6 +605,10 @@ class SchedulePanel(ctk.CTkFrame):
         if not selected:
             return
 
+        if selected[0].startswith('news:'):
+            self._clear_form_buttons()
+            return
+
         index = int(selected[0])
         channel_name = self.channel_var.get()
         start = self.start_time.get().strip()
@@ -607,6 +653,10 @@ class SchedulePanel(ctk.CTkFrame):
         if not selected:
             return
 
+        if selected[0].startswith('news:'):
+            self._clear_form_buttons()
+            return
+
         index = int(selected[0])
         self._reindex_run_status_after_delete(index)
         self.storage.delete_schedule_item(index)
@@ -625,6 +675,8 @@ class SchedulePanel(ctk.CTkFrame):
             return
         col = self.tree.identify_column(event.x)
         row = self.tree.identify_row(event.y)
+        if row.startswith('news:'):
+            return
         if col == self.ACTIVE_COLUMN and row:
             index = int(row)
             self.storage.toggle_schedule_item(index)
@@ -639,6 +691,10 @@ class SchedulePanel(ctk.CTkFrame):
             return
         selected = self.tree.selection()
         if not selected:
+            self._clear_form_buttons()
+            return
+
+        if selected[0].startswith('news:'):
             self._clear_form_buttons()
             return
 

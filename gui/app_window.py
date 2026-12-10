@@ -22,6 +22,7 @@ from gui.schedule_panel import SchedulePanel, TimeEntry
 from gui.status_bar import StatusBar
 from gui.recording_panel import RecordingPanel
 from gui.tab_strip import TabStrip
+from gui.news_panel import NewsPanel
 from gui.archive_panel import ArchivePanel
 from gui.qr_search_panel import QRSearchPanel
 from core.link_resolver import resolve_link, guess_type
@@ -208,6 +209,7 @@ class AppWindow:
         self.scheduler.start()
         self._start_background_checks()
         self.root.after(600, self.archive_panel.refresh_channels)
+        self.root.after(900, self.news_panel.refresh)
         threading.Thread(target=self._initialize_app, daemon=True).start()
         self.root.after(100, self._finish_initialization)
 
@@ -505,7 +507,7 @@ class AppWindow:
         self.workspace_tabs = TabStrip(
             self.root, tabs=[('live', 'Эфир и записи', 'tv'), ('archive', 'Архив', 'calendar'),
                              ('links', 'Мои ссылки', 'link'), ('downloads', 'Загрузки', 'download'),
-                             ('qr', 'Поиск кадров и QR', 'grid')],
+                             ('qr', 'Поиск кадров и QR', 'grid'), ('news', 'Теленовости', 'calendar')],
             command=self._on_workspace_changed, colors=c)
         self.workspace_tabs.pack(fill='x', padx=18, pady=(0, 12))
 
@@ -586,6 +588,65 @@ class AppWindow:
         self.archive_panel = ArchivePanel(self.root, self._archive_download_added)
         self.qr_panel = QRSearchPanel(self.root, self.archive_panel.controller, self.storage,
                                       self._open_qr_result)
+        self.news_download_rows = {}
+        self.news_panel = NewsPanel(self.root, self.scheduler, self.archive_panel.controller,
+                                    lambda _: None, self.schedule_panel.set_news_jobs,
+                                    self._sync_news_downloads)
+        self.schedule_panel.open_news_job = self.news_panel.open_scheduled
+
+    def _sync_news_downloads(self, engine):
+        from pathlib import Path
+        from core.archive_controller import ArchiveDownload
+        from core.tv_archive import ArchiveChannel, ArchiveRequest
+        from core.tv_news import CHANNEL_NAMES, times
+
+        shown = self.news_download_rows
+        for job in engine.data.jobs:
+            identity = job['id']
+            old = shown.get(identity)
+            active = engine.downloads.get(identity)
+            start, end = times(job)
+            terminal = job['state'] in {'Готово', 'Ошибка', 'Отменено', 'Частично'}
+            eligible = (not job.get('hidden_download') and end is not None and
+                        (active or terminal and (job.get('destination') == 'archive' or
+                         ('destination' not in job and
+                          (job.get('source_name') or 'в архивном каталоге' in job.get('error', '').casefold())))))
+            if not eligible:
+                if old:
+                    self.download_list.remove_archive_row(old[1])
+                    shown.pop(identity)
+                continue
+            attempt = job['attempts'][-1] if job['attempts'] else {}
+            signature = active[0] if active else (job['state'], job.get('error'), attempt.get('path'))
+            if old and (old[0] == signature or not active and old[1].status == job['state']
+                        and old[1].error == job.get('error', '')):
+                continue
+            if old:
+                self.download_list.remove_archive_row(old[1])
+            if active:
+                download = active[0]
+            else:
+                channel = ArchiveChannel(identity, job.get('source_name') or CHANNEL_NAMES[job['channel']])
+                download = ArchiveDownload(ArchiveRequest(channel, start, end), Config.get_recordings_dir(),
+                                           status=job['state'], error=job.get('error', ''))
+                if attempt.get('path'):
+                    download.output = Path(attempt['path'])
+                    download.progress.percent = '100%'
+            shown[identity] = signature, download
+
+            def hide(item=job):
+                item['hidden_download'] = True
+                engine.data.save()
+
+            def edit(item=job):
+                replace = item if item['state'] in {'Ошибка', 'Отменено', 'Частично'} else None
+                self.news_panel.edit(item, replacing=replace)
+
+            self.download_list.add_archive_download(
+                download, self._archive_download_count, lambda item=job: self.news_panel.retry(item),
+                edit=edit, history=lambda item=job: self.news_panel.history(item), on_delete=hide)
+            if active:
+                self.workspace_tabs.flash('downloads')
 
     def _archive_download_added(self, job):
         self.download_list.add_archive_download(
@@ -606,16 +667,21 @@ class AppWindow:
             self.archive_panel.pack_forget()
         if key != 'qr':
             self.qr_panel.pack_forget()
-        if key in {'archive', 'qr'}:
+        if key != 'news':
+            self.news_panel.active = False
+            self.news_panel.pack_forget()
+        if key in {'archive', 'qr', 'news'}:
             self.paned.pack_forget()
             self._hide_channel_preview()
             self.btn_toolbar_check.pack_forget()
-            panel = self.archive_panel if key == 'archive' else self.qr_panel
+            panel = {'archive': self.archive_panel, 'qr': self.qr_panel, 'news': self.news_panel}[key]
             panel.pack(fill='both', expand=True, padx=18, pady=(0, 10), before=self.status_bar)
             if key == 'archive':
                 self.archive_panel.activate()
-            else:
+            elif key == 'qr':
                 self.qr_panel.refresh_channels()
+            else:
+                self.news_panel.activate()
         else:
             self.paned.pack(fill='both', expand=True, padx=18, pady=(0, 10), before=self.status_bar)
             self._on_left_tab_changed('channels' if key == 'live' else key)
@@ -1531,6 +1597,7 @@ class AppWindow:
         self.root._page_host.close()
         self.root.title("TV Recorder — завершение…")
         RecordingMonitorWindow.close_if_open()
+        self.news_panel.close()
         self.qr_panel.begin_shutdown()
         self.archive_panel.begin_shutdown()
         self.preview_panel.stop()

@@ -76,7 +76,9 @@ class RecordingScheduler:
     def reload_schedules(self):
         """Перезагружает все задачи из хранилища."""
         with self._lock:
-            self.scheduler.remove_all_jobs()
+            for job in self.scheduler.get_jobs():
+                if not job.id.startswith("news:"):
+                    self.scheduler.remove_job(job.id)
             self._load_all_schedules()
         logger.info("Расписание перезагружено")
 

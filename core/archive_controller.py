@@ -248,6 +248,17 @@ class ArchiveController:
         if not self._closed:
             self._submit(self._close_preview())
 
+    def check_interval(self, request, *, timeout=4):
+        """Probe a bounded interval without saving media or using the preview session."""
+        async def check():
+            async with session_for(request.channel) as session:
+                await asyncio.wait_for(session.probe(request, ArchiveProgress()), timeout=timeout)
+            return True
+
+        if not self._closed:
+            return self._submit(check())
+        return None
+
     def download(self, request, directory):
         if self._closed:
             return None

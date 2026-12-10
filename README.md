@@ -24,6 +24,15 @@ Live preview, scheduled recordings, and recording progress in one window.
 - **Screen capture fallback** — when a direct stream cannot be extracted, the
   app can ask permission and record the visible browser player instead.
 
+## Federal TV news guide
+
+Open **TV News** to browse the news schedule for supported federal channels in
+Moscow time. Pick a bulletin on the grid or search by channel and time, then add
+one or several results for recording. Future broadcasts appear in **Schedule**,
+live broadcasts can start recording immediately, and past broadcasts go to
+**Downloads** when the archive is available. You can adjust the interval and
+select a stream before adding a job.
+
 ## QR search
 
 Scan live TV or an archive time range for QR codes. Select a channel and one
@@ -77,7 +86,7 @@ changed in Settings.
 ## Install the macOS app
 
 **Version 1.2.5 is available as a ready-to-install DMG for Apple Silicon Macs.**
-Download [TV Recorder 1.2.5 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.2.5/TV_Recorder_v1.2.5_Apple_Silicon.dmg)
+Download [TV Recorder 1.2.11 — DMG](https://github.com/sirdimitry/TV_recorder/releases/download/v1.2.11/TV_Recorder_v1.2.11_Apple_Silicon.dmg)
 or see the [release notes and SHA-256 checksum](https://github.com/sirdimitry/TV_recorder/releases/tag/v1.2.5).
 
 Download the [latest ready-to-install DMG](https://github.com/sirdimitry/TV_recorder/releases/latest) from GitHub, open it, and drag **TV Recorder** to **Applications**.

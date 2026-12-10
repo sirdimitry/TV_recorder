@@ -99,6 +99,7 @@ class DownloadList(ctk.CTkFrame):
         self.on_add = on_add
         self.row_widgets: Dict[str, dict] = {}
         self._archive_rows = {}
+        self._archive_delete_callbacks = {}
         self._archive_active = set()
         self._archive_poll_id = None
         self._empty_label: Optional[ctk.CTkLabel] = None
@@ -162,7 +163,7 @@ class DownloadList(ctk.CTkFrame):
         self.scroll_frame._parent_canvas.yview_scroll(units, 'units')
         return 'break'
 
-    def add_archive_download(self, job, on_count, retry, *, before=None):
+    def add_archive_download(self, job, on_count, retry, *, before=None, edit=None, history=None, on_delete=None):
         self._clear_empty_placeholder()
         c = self.colors
         request = job.request
@@ -192,6 +193,12 @@ class DownloadList(ctk.CTkFrame):
                                       command=lambda: self._delete_archive(job))
         delete_button.grid(row=0, column=5, padx=(0, 4))
         delete_button.grid_remove()
+        for index, (text, callback) in enumerate((('Параметры', edit), ('Попытки', history)), 6):
+            if callback:
+                ctk.CTkButton(row, text=text, command=callback, width=82, height=24).grid(
+                    row=0, column=index, padx=(0, 4))
+        if on_delete:
+            self._archive_delete_callbacks[job] = on_delete
         self._bind_scroll(row)
         self._archive_rows[job] = (row, bar, status, button, retry_button, delete_button)
         self._archive_active.add(job)
@@ -237,14 +244,23 @@ class DownloadList(ctk.CTkFrame):
             self.add_archive_download(replacement, self._archive_on_count, retry, before=row)
             row.destroy()
 
-    def _delete_archive(self, job):
-        if job in self._archive_active:
-            return
+    def remove_archive_row(self, job):
+        self._archive_active.discard(job)
+        self._archive_delete_callbacks.pop(job, None)
         widgets = self._archive_rows.pop(job, None)
         if widgets:
             widgets[0].destroy()
+            self._archive_on_count(len(self._archive_active))
         if not self.row_widgets and not self._archive_rows:
             self._show_empty_placeholder()
+
+    def _delete_archive(self, job):
+        if job in self._archive_active:
+            return
+        callback = self._archive_delete_callbacks.get(job)
+        if callback:
+            callback()
+        self.remove_archive_row(job)
 
     def _archive_error(self, error):
         from gui.inline_messages import messagebox
