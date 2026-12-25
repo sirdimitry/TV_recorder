@@ -10,6 +10,7 @@ import customtkinter as ctk
 from PIL import Image
 
 from core.downloader import RETRYABLE_DOWNLOAD_STATUSES
+from utils.tk_helpers import bind_row_delete
 from utils.config import Config
 from utils.icons import get_icon
 from utils.logger import logger
@@ -200,6 +201,7 @@ class DownloadList(ctk.CTkFrame):
         if on_delete:
             self._archive_delete_callbacks[job] = on_delete
         self._bind_scroll(row)
+        bind_row_delete(row, lambda: self._delete_archive(job), c['accent'])
         self._archive_rows[job] = (row, bar, status, button, retry_button, delete_button)
         self._archive_active.add(job)
         self._archive_on_count = on_count
@@ -443,6 +445,7 @@ class DownloadList(ctk.CTkFrame):
             'full_name': name, 'full_error': '', 'bar_mode': 'determinate',
         }
         self._bind_scroll(row)
+        bind_row_delete(row, lambda: self._on_delete(download_id), c['accent'])
         self._apply_status(download_id, item)
         self._update_row_widths(download_id, info_frame.winfo_width())
 
@@ -480,7 +483,7 @@ class DownloadList(ctk.CTkFrame):
             'resolving': c['text_muted'], 'downloading': c['accent'],
             'done': c['green'], 'partial': c['yellow'],
             'error': c['red'], 'processing_error': c['red'], 'canceled': c['text_muted'],
-            'paused': c['yellow'], 'pausing': c['yellow'], 'retrying': c['yellow'], 'processing': c['accent'],
+            'waiting_source': c['yellow'], 'paused': c['yellow'], 'pausing': c['yellow'], 'retrying': c['yellow'], 'processing': c['accent'],
         }
         dot_color = colors_by_status.get(status, c['text_muted'])
         widgets['status_dot'].configure(image=get_icon('record', dot_color, 10))
@@ -488,18 +491,20 @@ class DownloadList(ctk.CTkFrame):
         labels = {'resolving': 'Подключение', 'downloading': 'Загрузка', 'retrying': 'Повтор подключения',
                   'pausing': 'Остановка передачи…', 'paused': 'На паузе', 'processing': 'Сборка и проверка MP4',
                   'done': 'Готово', 'partial': 'Сохранено частично', 'error': 'Ошибка',
-                  'processing_error': 'Ошибка обработки', 'canceled': 'Отменено'}
+                  'processing_error': 'Ошибка обработки', 'canceled': 'Отменено',
+                  'waiting_source': 'Ожидание записи'}
         widgets['btn_pause'].configure(text='Продолжить' if status == 'paused' else 'Пауза',
             state='normal' if item.get('resume_supported') and (
                 status in ('resolving', 'downloading', 'retrying') or
                 status == 'paused' and not item.get('worker_active')) else 'disabled')
         widgets['badge'].configure(text=(
             'MP4'+(f' · {duration_label}' if duration_label else '')+' · '+labels.get(status, status)))
-        error_message = item.get('error_message') if status in ('partial', 'error', 'processing_error', 'paused', 'retrying') else ''
+        error_message = item.get('error_message') if status in ('partial', 'error', 'processing_error', 'paused', 'retrying', 'waiting_source') else ''
         if error_message:
             widgets['full_error'] = error_message
             info_width = widgets['label_name'].master.winfo_width()
-            widgets['error_label'].configure(text=_elide_text(self._error_font, error_message, info_width))
+            widgets['error_label'].configure(text=_elide_text(self._error_font, error_message, info_width),
+                                             text_color=c['yellow'] if status == 'waiting_source' else c['red'])
             if not widgets['error_shown']:
                 widgets['error_label'].pack(fill='x', anchor='w', pady=(2, 0))
                 widgets['error_shown'] = True
@@ -714,7 +719,7 @@ class DownloadList(ctk.CTkFrame):
             return
         items = [task.to_dict() for task in self.downloader.get_all_downloads()]
         terminal_changed = any(
-            item.get('status') in ('done', 'partial', 'error', 'processing_error', 'canceled', 'paused')
+            item.get('status') in ('done', 'partial', 'error', 'processing_error', 'canceled', 'paused', 'waiting_source')
             and self._last_queued_status.get(item.get('id')) != item.get('status')
             for item in items
         )

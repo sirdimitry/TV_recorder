@@ -80,11 +80,12 @@ def show_add_download_dialog(parent, colors, storage, downloader, on_added=None)
     detect_generation = 0
     detection_timer = None
     checked_url = None
+    deferred_url = None
 
     def on_url_change(*_):
-        nonlocal detect_generation, detection_timer, checked_url
+        nonlocal detect_generation, detection_timer, checked_url, deferred_url
         detect_generation += 1
-        checked_url = None
+        checked_url = deferred_url = None
         if detection_timer is not None:
             dialog._inline_page.after_cancel(detection_timer)
             detection_timer = None
@@ -93,7 +94,7 @@ def show_add_download_dialog(parent, colors, storage, downloader, on_added=None)
         resolution_var.set('Проверяем…' if url else '—')
         quality_hint.configure(text='')
         hint.configure(text='Ищем видео на странице…' if url else '')
-        download_button.configure(state='disabled')
+        download_button.configure(state='disabled', text='Скачать')
         if url:
             detection_timer = dialog._inline_page.after(600, start_detection, url, detect_generation)
 
@@ -103,7 +104,7 @@ def show_add_download_dialog(parent, colors, storage, downloader, on_added=None)
 
         def resolve_async():
             try:
-                info = resolve_link(url)
+                info = resolve_link(url, for_download=True)
                 heights = list_available_heights(url, info) if info.ok else None
             except Exception:
                 dialog._inline_page.after(0, apply, None, None)
@@ -111,13 +112,17 @@ def show_add_download_dialog(parent, colors, storage, downloader, on_added=None)
             dialog._inline_page.after(0, apply, info, heights)
 
         def apply(info, heights):
-            nonlocal checked_url
+            nonlocal checked_url, deferred_url
             if generation != detect_generation:
                 return
             if info is None or not info.ok:
                 resolution_var.set('—')
                 error = info.error if info else 'ошибка проверки источника'
-                hint.configure(text=f'Не удалось проверить ссылку: {error}')
+                hint.configure(text=error if info and info.download_deferred
+                               else f'Не удалось проверить ссылку: {error}')
+                if info and info.download_deferred:
+                    deferred_url = url
+                    download_button.configure(state='normal', text='Проверить снова')
                 return
 
             checked_url = url
@@ -131,12 +136,15 @@ def show_add_download_dialog(parent, colors, storage, downloader, on_added=None)
             else:
                 resolution_var.set('Авто')
                 quality_hint.configure(text='Источник не сообщил разрешение. Будет использован доступный поток.')
-            download_button.configure(state='normal')
+            download_button.configure(state='normal', text='Скачать')
 
         threading.Thread(target=resolve_async, daemon=True).start()
 
     def save():
         url = url_var.get().strip()
+        if url == deferred_url:
+            on_url_change()
+            return
         if url != checked_url:
             return
         resolution = resolution_var.get()

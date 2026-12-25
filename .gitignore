@@ -95,3 +95,7 @@ data/recording_history/
 work-ui/
 packaging/.build-deps/
 packaging/*.zip.sha256
+
+# Local-only live recording verification receipts and test workspaces
+/reports/live-recording-*.json
+/work/

@@ -43,6 +43,8 @@ try:
 except ImportError:
     YTDLP_AVAILABLE = False
 
+from core.download_availability import (MESSAGES as DOWNLOAD_MESSAGES, classify_1tv_page,
+                                        direct_live_page, one_tv_host, probe_hls, provider_status)
 from core.video_page_url import normalize_mail_url, yandex_preview_id, extract_yandex_source
 from utils.config import Config
 from utils.logger import logger
@@ -155,14 +157,16 @@ def _find_tvzvezda_video(node, path: str):
     return None
 
 
-def _resolve_known_site(url: str, timeout: int) -> Optional['LinkInfo']:
+def _resolve_known_site(url: str, timeout: int, *, for_download: bool = False) -> Optional['LinkInfo']:
     """Проверенные прямые пути из srch-dwnld для сайтов со сломанным generic yt-dlp."""
     headers = {'User-Agent': _DEFAULT_UA, 'Referer': url}
     if '1tv.ru/' in url.lower():
-        onetv = _resolve_1tv(url, timeout)
+        if for_download and direct_live_page(url):
+            return _download_deferred("live")
+        onetv = _resolve_1tv(url, timeout, for_download=for_download)
         if onetv is not None:
             return onetv
-        onetv = _resolve_1tv_playlist(url, timeout)
+        onetv = _resolve_1tv_playlist(url, timeout, for_download=for_download)
         if onetv is not None:
             return onetv
 
@@ -235,10 +239,54 @@ class LinkInfo:
     # тратить время на открытие браузерного окна.
     skip_browser_fallback: bool = False
     available_heights: tuple[int, ...] = ()
+    # Authoritative source status, not the legacy duration-based recording hint.
+    availability: str = "unknown"
+    download_deferred: bool = False
+
+
+def _download_deferred(state, info=None):
+    return LinkInfo(ok=False, title=info.title if info else "",
+                    thumbnail=info.thumbnail if info else "",
+                    error=DOWNLOAD_MESSAGES[state], availability=state,
+                    download_deferred=True, skip_browser_fallback=True)
 
 
 def resolve_link(url: str, timeout: int = 15, target_height: int = TARGET_HEIGHT,
-                  allow_tass_browser: bool = True, allow_browser_sniff: bool = True) -> LinkInfo:
+                 allow_tass_browser: bool = True, allow_browser_sniff: bool = True,
+                 *, for_download: bool = False) -> LinkInfo:
+    """Preserve the recording resolver; only the full-download path is gated."""
+    if for_download and isinstance(url, str) and urlparse(url).path.lower().endswith(".m3u8"):
+        state, _ = probe_hls(url, {"User-Agent": _DEFAULT_UA}, timeout)
+        if state == "open_playlist":
+            return _download_deferred(state)
+    info = _resolve_link(url, timeout, target_height, allow_tass_browser, allow_browser_sniff,
+                         for_download=for_download)
+    if not for_download or info.download_deferred:
+        return info
+    if info.availability in DOWNLOAD_MESSAGES:
+        return _download_deferred(info.availability, info)
+    if info.ok and info.video_url:
+        headers = info.headers or {"User-Agent": _DEFAULT_UA, "Referer": url}
+        state, duration = probe_hls(info.video_url, headers, timeout)
+        if state == "open_playlist":
+            return _download_deferred(state, info)
+        if state == "closed" and duration:
+            # First Channel may expose an already-closed fragment rather than
+            # the full episode. Compare real playlist duration against its
+            # video_materials metadata; do not silently return a partial file.
+            if (one_tv_host(url) and isinstance(info.duration, (float, int))
+                    and info.duration - duration > max(60, info.duration * .1)):
+                deferred = _download_deferred("unconfirmed", info)
+                deferred.error = "Длительность плейлиста меньше заявленной. Полная запись выпуска не подтверждена."
+                return deferred
+            if not info.duration:
+                info.duration = duration
+    return info
+
+
+def _resolve_link(url: str, timeout: int = 15, target_height: int = TARGET_HEIGHT,
+                  allow_tass_browser: bool = True, allow_browser_sniff: bool = True,
+                  *, for_download: bool = False) -> LinkInfo:
     """Разбирает страницу/ссылку: сперва через yt-dlp, а если для этого
     сайта у него нет экстрактора — пробует найти прямую ссылку на поток
     прямо в HTML страницы, а если и там пусто (сайт рисует плеер через
@@ -270,7 +318,8 @@ def resolve_link(url: str, timeout: int = 15, target_height: int = TARGET_HEIGHT
         except (requests.RequestException, ValueError) as error:
             logger.info(f"LinkResolver: новое правило Яндекса не подошло, пробуем прежний обработчик: {error}")
 
-    known_site = _resolve_known_site(url, timeout)
+    known_site = (_resolve_known_site(url, timeout, for_download=True) if for_download
+                  else _resolve_known_site(url, timeout))
     if known_site is not None:
         logger.info(f"LinkResolver: использован прямой резолвер для '{url}'")
         return known_site
@@ -280,8 +329,9 @@ def resolve_link(url: str, timeout: int = 15, target_height: int = TARGET_HEIGHT
 
     ytdlp_result = None
     if YTDLP_AVAILABLE:
-        ytdlp_result = _resolve_via_ytdlp(url, timeout, target_height)
-        if ytdlp_result.ok:
+        ytdlp_result = (_resolve_via_ytdlp(url, timeout, target_height, for_download=True)
+                        if for_download else _resolve_via_ytdlp(url, timeout, target_height))
+        if ytdlp_result.ok or (for_download and ytdlp_result.availability in DOWNLOAD_MESSAGES):
             return ytdlp_result
 
     fallback = _resolve_via_html_scrape(url, timeout, target_height)
@@ -497,13 +547,17 @@ def _resolve_via_browser_sniff(sniff_url: str, referer: str, timeout: int) -> Op
     return stream_url, body
 
 
-def _resolve_via_ytdlp(url: str, timeout: int, target_height: int = TARGET_HEIGHT, referer: str = '') -> LinkInfo:
+def _resolve_via_ytdlp(url: str, timeout: int, target_height: int = TARGET_HEIGHT, referer: str = '',
+                       *, for_download: bool = False) -> LinkInfo:
     opts = {
         'quiet': True,
         'no_warnings': True,
         'noplaylist': True,
         'format': _format_selector(target_height),
         'socket_timeout': timeout,
+        # Upcoming and processing events may have no formats yet. Keep their
+        # explicit status instead of forcing an ordinary extraction error.
+        **({'ignore_no_formats_error': True} if for_download else {}),
         **({'http_headers': {'User-Agent': _DEFAULT_UA, 'Referer': referer}} if referer else {}),
     }
     try:
@@ -521,6 +575,9 @@ def _resolve_via_ytdlp(url: str, timeout: int, target_height: int = TARGET_HEIGH
 
     title = info.get('title') or url
     thumbnail = info.get('thumbnail') or ''
+    availability = provider_status(info)
+    if for_download and availability in DOWNLOAD_MESSAGES:
+        return _download_deferred(availability, LinkInfo(False, title=title, thumbnail=thumbnail))
     is_live = bool(info.get('is_live'))
     duration = info.get('duration') if not is_live else None
 
@@ -536,7 +593,8 @@ def _resolve_via_ytdlp(url: str, timeout: int, target_height: int = TARGET_HEIGH
 
     if not video_url:
         return LinkInfo(ok=False, title=title, thumbnail=thumbnail,
-                         error="Не удалось получить прямую ссылку на поток")
+                         error="Не удалось получить прямую ссылку на поток",
+                         availability=availability)
 
     # yt-dlp's generic 'html5'-экстрактор просто берёт первый <audio>/<video>
     # тег со страницы — если настоящее видео рендерится через JS (как часто
@@ -557,7 +615,7 @@ def _resolve_via_ytdlp(url: str, timeout: int, target_height: int = TARGET_HEIGH
     # дефолтный User-Agent.
     return LinkInfo(ok=True, title=title, thumbnail=thumbnail, is_live=is_live, duration=duration,
                      video_url=video_url, audio_url=audio_url, headers=headers,
-                     available_heights=_video_heights(info))
+                     available_heights=_video_heights(info), availability=availability)
 
 
 _ONETV_NEWS_ID_RE = re.compile(
@@ -565,7 +623,7 @@ _ONETV_NEWS_ID_RE = re.compile(
     re.IGNORECASE)
 
 
-def _resolve_1tv(url: str, timeout: int) -> Optional[LinkInfo]:
+def _resolve_1tv(url: str, timeout: int, *, for_download: bool = False) -> Optional[LinkInfo]:
     """Короткие /n/<id> и полные /news/<date>/<id>-<slug> ссылки 1tv.ru
     указывают на один материал. Статьи рисуют плеер JS-ом (EUMP, static.1tv.ru) —
     в сыром HTML ссылки нет. Но сам плеер после гидратации просто дёргает
@@ -594,6 +652,8 @@ def _resolve_1tv(url: str, timeout: int) -> Optional[LinkInfo]:
         logger.debug(f"LinkResolver/1tv: не удалось разобрать '{url}': {e}")
         return None
 
+    if for_download and provider_status(item) in DOWNLOAD_MESSAGES:
+        return _download_deferred(provider_status(item))
     sources = item.get('sources') or []
     stream_url = next((s['src'] for s in sources if s.get('type') == 'application/x-mpegURL'), None)
     if not stream_url:
@@ -613,14 +673,18 @@ def _resolve_1tv(url: str, timeout: int) -> Optional[LinkInfo]:
     logger.info(f"LinkResolver/1tv: нашли поток для '{url}' через video_materials.json")
     return LinkInfo(ok=True, title=item.get('title', url), thumbnail=item.get('poster', ''),
                      is_live=False, duration=item.get('duration'), video_url=stream_url,
-                     headers={'User-Agent': _DEFAULT_UA, 'Referer': url})
+                     availability=provider_status(item), headers={'User-Agent': _DEFAULT_UA, 'Referer': url})
 
 
-def _resolve_1tv_playlist(url: str, timeout: int) -> Optional[LinkInfo]:
+def _resolve_1tv_playlist(url: str, timeout: int, *, for_download: bool = False) -> Optional[LinkInfo]:
     """Выпуски /shows/ и короткие /-/ ссылки содержат URL плейлиста плеера."""
     try:
         page = requests.get(url, headers={'User-Agent': _DEFAULT_UA}, timeout=timeout)
         page.raise_for_status()
+        if for_download:
+            availability = classify_1tv_page(page.url, page.text)
+            if availability in DOWNLOAD_MESSAGES:
+                return _download_deferred(availability)
         match = _TV1_PLAYLIST_RE.search(page.text)
         if not match:
             return None
@@ -635,7 +699,11 @@ def _resolve_1tv_playlist(url: str, timeout: int) -> Optional[LinkInfo]:
         item = next((entry for entry in items if isinstance(entry, dict)
                      and str(entry.get('uid')) == video_id.group(1)), None) if video_id else None
         if item is None:
+            if for_download and video_id:
+                return None
             item = items[0]
+        if for_download and provider_status(item) in DOWNLOAD_MESSAGES:
+            return _download_deferred(provider_status(item))
         variants = {entry.get('name'): entry.get('src') for entry in item.get('mbr', [])
                     if isinstance(entry, dict) and entry.get('src')}
         stream_url = next((entry.get('src') for entry in item.get('sources', [])
@@ -651,7 +719,7 @@ def _resolve_1tv_playlist(url: str, timeout: int) -> Optional[LinkInfo]:
         logger.info("LinkResolver/1tv: нашли поток выпуска через плейлист %s", playlist_url)
         return LinkInfo(ok=True, title=item.get('title') or url, thumbnail=item.get('poster', ''),
                         duration=item.get('duration'), video_url=stream_url, is_live=False,
-                        headers={'User-Agent': _DEFAULT_UA, 'Referer': page.url})
+                        availability=provider_status(item), headers={'User-Agent': _DEFAULT_UA, 'Referer': page.url})
     except (requests.RequestException, ValueError, TypeError, AttributeError, KeyError) as exc:
         logger.debug("LinkResolver/1tv: плейлист выпуска недоступен для %s: %s", url, exc)
         return None

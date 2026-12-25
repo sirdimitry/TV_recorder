@@ -1,3 +1,16 @@
+## 1.2.20 — 2026-12-25
+
+- Select loss-aware segment recovery by stream capabilities instead of channel names, for compatible clear live MPEG-TS HLS sources. Verify the required audio/video tracks before selection and retain the existing capture path for unsupported sources.
+
+## [1.2.21] - 2026-12-25
+
+- See the accompanying Git commit message for details.
+- Fetch playlist and segment data independently, retry incomplete responses, preserve segment order, and report unrecoverable gaps rather than treating a short recording as complete. Keep the existing pause, stop, schedule, archive, and recovery workflows.
+- Increase manifest/segment response timeouts for slow sources; constrain segment requests to the selected source or known CDN family and avoid forwarding sensitive headers across origins.
+- The full-download path now distinguishes live, upcoming and processing broadcasts from completed archives. Recording live feeds remains available.
+- Improve archive clip copying and live-only channel handling, scheduled news-job controls, and recording/download UI feedback.
+- Verified on macOS ARM with FFmpeg 9.1: 276 automated tests passed; the local one-hour and short live checks confirmed uninterrupted audio/video. This is a source update, not a new binary release.
+
 ## 1.2.5 — 2026-12-07
 
 - Add live recording diagnostics by session UUID with sanitized TXT and JSON exports.

@@ -3,6 +3,7 @@ import os
 import platform
 import subprocess
 import threading
+import time
 import unicodedata
 from pathlib import Path
 from gui.inline_messages import messagebox
@@ -15,6 +16,7 @@ from core.link_resolver import resolve_link
 from core.recorder import Recorder, RecordingTask
 from core.storage import Storage
 from gui.download_list import _elide_text
+from utils.tk_helpers import bind_row_delete
 from utils.config import Config
 from utils.icons import get_icon
 from utils.logger import logger
@@ -54,11 +56,16 @@ class RecordingPanel(ctk.CTkFrame):
         self.refresh()
 
         self.recorder.set_ui_callback(self._refresh_requested.set)
+        self._timer_second = None
         self._refresh_job = self.after(100, self._poll_refresh)
 
     def _poll_refresh(self):
         self._refresh_job = self.after(100, self._poll_refresh)
-        if self._refresh_requested.is_set():
+        second = int(time.monotonic())
+        tick = second != self._timer_second
+        self._timer_second = second
+        if self._refresh_requested.is_set() or (tick and any(
+                task_active(task) for task in self.recorder.get_all_tasks())):
             self._refresh_requested.clear()
             self.refresh()
 
@@ -237,12 +244,10 @@ class RecordingPanel(ctk.CTkFrame):
     def _render_task(self, task, widgets):
         model = card_model(task)
         active = task_active(task)
-        if model['state'] == 'connecting':
-            timer = 'Ожидание ' + task.format_elapsed_time()
-        elif active:
-            saved = sum(part.get('container_duration') or 0 for part in task.parts
-                        if part.get('status') in ('completed', 'partial'))
-            timer = format_clip_time(int(saved + max(0, task.media_seconds)))
+        if active:
+            timer = format_clip_time(task.get_active_elapsed_time())
+            if model['state'] == 'connecting':
+                timer = 'Ожидание ' + timer
         else:
             timer = task.format_elapsed_time()
         status = model['label']
@@ -380,6 +385,7 @@ class RecordingPanel(ctk.CTkFrame):
             logo_lbl=logo, timer=timer, result=status, accent_bar=accent, actions=actions,
             btn_pause=pause, btn_stop=stop, btn_del=delete, btn_open=play, btn_folder=folder,
             btn_info=details, btn_merge=merge)
+        bind_row_delete(row, lambda: self._remove_visible_task(task), c['accent'])
         row.bind('<Configure>', lambda event, tid=task.task_id: self._update_name_width(tid))
 
     def _update_name_width(self, task_id):
@@ -450,6 +456,11 @@ class RecordingPanel(ctk.CTkFrame):
             if unicodedata.normalize('NFC', candidate.name) == target_name and candidate.is_file():
                 return candidate
         return None
+
+    def _remove_visible_task(self, task):
+        widgets = self.task_widgets.get(task.task_id)
+        if widgets and widgets['btn_del'].winfo_viewable():
+            self._remove_task(task)
 
     def _remove_task(self, task: RecordingTask):
         self.recorder.remove_task(task.task_id)

@@ -28,7 +28,7 @@ from utils.filenames import unique_media_path
 from utils.logger import logger
 
 
-RETRYABLE_DOWNLOAD_STATUSES = frozenset({'error', 'processing_error', 'partial', 'canceled'})
+RETRYABLE_DOWNLOAD_STATUSES = frozenset({'error', 'processing_error', 'partial', 'canceled', 'waiting_source'})
 
 
 class DownloadTask:
@@ -377,7 +377,7 @@ class Downloader:
     def _download_attempt(self, task: DownloadTask, *, retry_tls: bool):
         if not self._check_task_directory(task):
             return
-        info = resolve_link(task.url, target_height=task.target_height)
+        info = resolve_link(task.url, target_height=task.target_height, for_download=True)
         if self._is_canceled(task):
             # Отменили, пока резолвили ссылку (ffmpeg ещё не запускался,
             # cancel_download() тут ничего не остановил) — не затираем
@@ -387,8 +387,13 @@ class Downloader:
             with self._lock:
                 if self._closing or task.status == 'canceled':
                     return
-                task.status = 'error'
+                waiting = getattr(info, 'download_deferred', False) is True
+                task.status = 'waiting_source' if waiting else 'error'
                 task.error_message = info.error or 'Не удалось найти поток'
+            if waiting:
+                logger.info(f"Downloader: источник ещё не готов (id: {task.task_id}): {task.error_message}")
+                self._notify_ui()
+                return
             logger.warning(f"Downloader: не удалось разобрать '{task.url}' (id: {task.task_id}): {task.error_message}")
             self._notify_ui()
             if task.on_complete:

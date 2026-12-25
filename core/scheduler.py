@@ -295,8 +295,10 @@ class RecordingScheduler:
         window = self._active_window(schedule_item, deadline - timedelta(microseconds=1))
         scheduled_start = window[0] if window else None
         extra_headers = None
+        refresh_live_source = None
         if source_type == 'link':
-            info = resolve_link(target.get('url', ''))
+            page_url = target.get('url', '')
+            info = resolve_link(page_url)
             if not info.ok:
                 # Прямую ссылку получить не удалось никаким автоматическим
                 # способом (link_resolver уже перепробовал yt-dlp/HTML-скрейп/
@@ -336,6 +338,8 @@ class RecordingScheduler:
                             f"строго в {deadline:%H:%M:%S}")
                 return True
             video_url, audio_url, extra_headers = info.video_url, info.audio_url, info.headers
+            if info.is_live and not audio_url:
+                refresh_live_source = lambda: resolve_link(page_url, timeout=8)
         else:
             # audio_url — для каналов, у которых видео и звук на CDN лежат
             # раздельными HLS-рендициями (см. MANUAL_FIXES в m3u_parser.py:
@@ -375,10 +379,12 @@ class RecordingScheduler:
             duration_limit_seconds=remaining if source_type == 'link' else None,
             start_deadline_timestamp=deadline.timestamp(),
             scheduled_start=scheduled_start,
-            is_live_channel=(source_type != 'link'),
+            is_live_channel=(source_type != 'link' or refresh_live_source is not None),
+            refresh_live_source=refresh_live_source,
+            r24_window=window if schedule_item.get('r24_recovery') else None,
             prepared_stream_url=prepared_url,
             channel_id=target.get('id') if source_type == 'channel' else None,
-            expect_audio=target.get('expect_audio', True) if source_type != 'link' else bool(audio_url),
+            expect_audio=target.get('expect_audio', True) if source_type != 'link' else bool(audio_url or refresh_live_source),
             expected_duration_seconds=(
                 (deadline - window[0]).total_seconds() if source_type == 'channel' and window
                 else min(remaining, info.duration) if source_type == 'link'

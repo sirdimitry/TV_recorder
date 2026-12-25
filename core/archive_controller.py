@@ -99,6 +99,9 @@ class ArchiveController:
                 self.cached = {}
         except (OSError, ValueError, KeyError, TypeError):
             self.cached = {}
+        for channel in self.catalog['ngenix']:
+            if not channel.supports_archive:
+                self.cached[channel.slug] = {'state': 'live_only', 'dates': []}
 
     def _run_loop(self):
         asyncio.set_event_loop(self._loop)
@@ -142,6 +145,9 @@ class ArchiveController:
                       'checked_at': datetime.now(MOSCOW).isoformat()}
             async with semaphore:
                 try:
+                    if not getattr(channel, 'supports_archive', True):
+                        result.update(state='live_only', message='Доступен только прямой эфир.')
+                        return
                     async with asyncio.timeout(28 if provider == 'ngenix' else 55), session_for(channel) as session:
                         now = datetime.now(MOSCOW)
                         if provider == 'ngenix':
@@ -275,13 +281,13 @@ class ArchiveController:
                 job.status = 'Загрузка'
                 directory.mkdir(parents=True, exist_ok=True)
                 title = f'{request.channel.name}_{request.start:%Y-%m-%d_%H-%M-%S}_{request.end:%H-%M-%S}'
-                output = unique_media_path(directory, title)
                 with tempfile.TemporaryDirectory(prefix='.tvrec-archive-', dir=directory) as work:
                     async with session_for(request.channel) as session:
                         plan = await session.probe(request, progress)
                         result = await session.download(plan, Path(work), progress)
                     if progress.stop_requested:
                         raise ArchiveCanceled()
+                    output = unique_media_path(directory, title, extension=result.suffix)
                     os.replace(result, output)
                 job.output = output
                 progress.percent = '100%'

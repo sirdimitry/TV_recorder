@@ -14,7 +14,7 @@ from core.storage import Storage
 from utils.config import Config
 from utils.icons import get_icon
 from utils.logger import logger
-from utils.tk_helpers import bind_cyrillic_layout_shortcuts
+from utils.tk_helpers import bind_cyrillic_layout_shortcuts, bind_delete_key
 from utils.timecode import format_clock_time, parse_clock_time
 
 
@@ -83,7 +83,9 @@ class SchedulePanel(ctk.CTkFrame):
         self.storage = Storage()
         self.on_schedule_changed = on_schedule_changed
         self.news_rows = {}
+        self.removable_news_rows = set()
         self.open_news_job = None
+        self.delete_news_job = None
         self.on_record_now = on_record_now
         self.on_clear_recordings = on_clear_recordings
         self.on_link_added = on_link_added
@@ -108,6 +110,10 @@ class SchedulePanel(ctk.CTkFrame):
         self.form_toggle = ctk.CTkButton(header, text='Новая запись', width=112, height=28,
                                          command=self._toggle_form)
         self.form_toggle.pack(side='right')
+        self.delete_selected = ctk.CTkButton(header, text='Удалить', width=82, height=28,
+                                            fg_color=c['bg_tertiary'], state='disabled',
+                                            command=self._delete_from_form)
+        self.delete_selected.pack(side='right', padx=(0, 6))
 
         form_frame = self.form_frame = ctk.CTkFrame(
             self, fg_color=c['bg_tertiary'], corner_radius=Config.RADIUS_SM)
@@ -236,7 +242,7 @@ class SchedulePanel(ctk.CTkFrame):
 
         columns = ('channel', 'source', 'time', 'days', 'active', 'status')
         self.table_frame = table_frame
-        self.tree = ttk.Treeview(table_frame, columns=columns, show='headings', height=3)
+        self.tree = ttk.Treeview(table_frame, columns=columns, show='headings', height=3, selectmode='browse')
 
         self.tree.heading('channel', text='Канал / ссылка')
         self.tree.heading('source', text='Тип')
@@ -261,6 +267,7 @@ class SchedulePanel(ctk.CTkFrame):
         self.tree.bind('<<TreeviewSelect>>', self._on_tree_select)
         self.tree.bind('<Button-1>', self._on_tree_click, add='+')
         self.tree.bind('<Double-1>', self._open_news_row, add='+')
+        bind_delete_key(self.tree, self._delete_from_form)
 
     def _toggle_form(self):
         if self.form_frame.winfo_manager():
@@ -383,10 +390,12 @@ class SchedulePanel(ctk.CTkFrame):
     def set_news_jobs(self, jobs):
         from core.tv_news import CHANNEL_NAMES, times
         rows = {}
+        removable = set()
         for job in jobs:
             scheduled = job['state'] in {'planned', 'waiting'}
             needs_attention = job['state'] in {'Ошибка', 'Частично'} and job.get('destination') in {'live', 'schedule'}
-            live_status = {'starting': 'Подключение…', 'recording': 'Запись'}.get(job['state'])
+            live_status = {'checking': 'Проверка начала…', 'starting': 'Подключение…',
+                           'recording': 'Запись'}.get(job['state'])
             if not (scheduled or live_status or needs_attention):
                 continue
             start, end = times(job)
@@ -394,7 +403,10 @@ class SchedulePanel(ctk.CTkFrame):
             stop = end.strftime('%H:%M') if end else '—'
             if end and end.date() != start.date():
                 stop = end.strftime('%d.%m %H:%M')
-            rows['news:'+job['id']] = (label, 'Новости', f'{start:%H:%M} — {stop} МСК',
+            row = 'news:'+job['id']
+            if scheduled or needs_attention or job['state'] == 'checking':
+                removable.add(row)
+            rows[row] = (label, 'Новости', f'{start:%H:%M} — {stop} МСК',
                                       start.strftime('%d.%m.%Y'), '✓' if scheduled or live_status else '—',
                                       job.get('error') or live_status or 'Ожидает запуска')
         if rows != self.news_rows:
@@ -403,6 +415,8 @@ class SchedulePanel(ctk.CTkFrame):
                     self.tree.delete(row)
             self.news_rows = rows
             self._render_news_rows()
+        self.removable_news_rows = removable
+        self._update_delete_button()
 
     def _render_news_rows(self):
         for row, values in self.news_rows.items():
@@ -648,18 +662,30 @@ class SchedulePanel(ctk.CTkFrame):
 
         logger.info(f"Расписание обновлено: индекс {index}")
 
+    def _can_delete_row(self, row):
+        return not row.startswith('news:') or (self.delete_news_job and row in self.removable_news_rows)
+
+    def _update_delete_button(self):
+        selected = self.tree.selection()
+        allowed = selected and self._can_delete_row(selected[0])
+        self.delete_selected.configure(state='normal' if allowed else 'disabled')
+
     def _delete_from_form(self):
         selected = self.tree.selection()
-        if not selected:
+        if not selected or not self._can_delete_row(selected[0]):
+            return
+        row = selected[0]
+        if not messagebox.askyesno('Удалить задание',
+                                   f'Удалить «{self.tree.set(row, "channel")}» из расписания?',
+                                   parent=self.winfo_toplevel()):
+            return
+        if row.startswith('news:'):
+            self.delete_news_job(row.split(':', 1)[1])
             return
 
-        if selected[0].startswith('news:'):
-            self._clear_form_buttons()
-            return
-
-        index = int(selected[0])
-        self._reindex_run_status_after_delete(index)
+        index = int(row)
         self.storage.delete_schedule_item(index)
+        self._reindex_run_status_after_delete(index)
         self.refresh()
         self._clear_form()
 
@@ -687,6 +713,7 @@ class SchedulePanel(ctk.CTkFrame):
             return 'break'
 
     def _on_tree_select(self, event):
+        self._update_delete_button()
         if self._clearing_form:
             return
         selected = self.tree.selection()

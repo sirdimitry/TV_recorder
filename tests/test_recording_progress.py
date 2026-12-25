@@ -120,7 +120,7 @@ class ProgressTests(unittest.TestCase):
         scheduler._running = True
         scheduler._entries = [(target, item, 0)]
         scheduler.recorder.start_recording.return_value = 'task'
-        info = SimpleNamespace(ok=True, video_url='https://example/file.mp4', audio_url=None, headers={})
+        info = SimpleNamespace(ok=True, is_live=False, video_url='https://example/file.mp4', audio_url=None, headers={})
         with patch('core.scheduler.resolve_link', return_value=info):
             self.assertTrue(scheduler._pre_record_check(target, item, 0,
                             deadline=datetime.now()+timedelta(minutes=1)))

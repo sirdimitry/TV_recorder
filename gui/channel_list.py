@@ -9,6 +9,7 @@ from PIL import Image
 from core.checker import StreamChecker, StreamStatus
 from gui.download_list import _elide_text
 from gui.recording_presenter import LABELS, STATE_ACCENT, task_state
+from utils.tk_helpers import bind_row_delete
 from utils.config import Config
 from utils.icons import get_icon
 from utils.logger import logger
@@ -150,6 +151,7 @@ class ChannelList(ctk.CTkFrame):
         row.bind('<Enter>', on_enter)
         row.bind('<Leave>', on_leave)
 
+        bind_row_delete(row, lambda: self._on_delete(name), c['accent'])
         self._load_logo(name, channel.get('logo_url', ''), logo_label)
 
     def _load_logo(self, name: str, logo_url: str, logo_label: ctk.CTkLabel):

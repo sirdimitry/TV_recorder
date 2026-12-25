@@ -257,7 +257,7 @@ class ArchivePanel(ctk.CTkFrame):
         output = ctk.CTkFrame(save, fg_color='transparent')
         output.grid(row=2, column=0, columnspan=2, sticky='ew', padx=12, pady=(4, 4))
         output.columnconfigure(0, weight=1)
-        self.job_label = self._label(output, 'MP4 · до 4 часов · папка записей', size=10, color='text_secondary', anchor='w')
+        self.job_label = self._label(output, 'Без перекодирования · до 4 часов · папка записей', size=10, color='text_secondary', anchor='w')
         self.job_label.grid(row=0, column=0, sticky='ew')
         for variable in (self.start, self.end):
             variable.trace_add('write', lambda *_: self._validate_interval())
@@ -391,7 +391,11 @@ class ArchivePanel(ctk.CTkFrame):
             self.tree.selection_set(family.key)
             self.tree.see(family.key)
         self._validate_interval()
-        if self._active:
+        if not getattr(channel, 'supports_archive', True):
+            self._stop_preview()
+            self.watch_btn.configure(state='disabled')
+            self.message.configure(text='Откройте 360ТВ во вкладке «Эфир и записи».')
+        elif self._active:
             self._seek_from_fields()
 
     def _reset_selection_time(self, selected_at):
@@ -425,11 +429,14 @@ class ArchivePanel(ctk.CTkFrame):
         self.preview.clear('Просмотр остановлен')
         self._play_request = None
         self._loading = False
-        self.watch_btn.configure(text='Смотреть архив', state='normal')
+        self.watch_btn.configure(text='Смотреть архив', state=self._archive_watch_state())
         self.clock.configure(text='Просмотр остановлен')
         self.audio_btn.configure(text='Звук: выкл.')
         self.message.configure(text='Выберите дату и нажмите «Смотреть архив», чтобы продолжить.',
                                text_color=self.c['text_secondary'])
+
+    def _archive_watch_state(self):
+        return 'normal' if getattr(self._selected, 'supports_archive', True) else 'disabled'
 
     def _validate_interval(self):
         if self._editing:
@@ -443,7 +450,7 @@ class ArchivePanel(ctk.CTkFrame):
         except ValueError:
             self.duration_label.configure(text='Задайте начало и конец', text_color=self.c['text_secondary'])
             valid = False
-        self.save_btn.configure(state='normal' if valid else 'disabled')
+        self.save_btn.configure(state=self._archive_watch_state() if valid else 'disabled')
 
     def _resize_workspace(self, _event=None):
         if self._resize_id is None:
@@ -476,7 +483,12 @@ class ArchivePanel(ctk.CTkFrame):
                  'live_only': 'Архив не подтверждён. Попробуйте другую версию.',
                  'unavailable': 'Версия недоступна. Выберите другую в меню сверху.',
                  'unknown': 'Доступность уточняется при подключении.'}
-        self.channel_hint.configure(text=hints.get(state, hints['unknown']))
+        if not self._loading:
+            self.watch_btn.configure(state=self._archive_watch_state())
+        hint = hints.get(state, hints['unknown'])
+        if not getattr(self._selected, 'supports_archive', True):
+            hint = 'Доступен прямой эфир. Источника для просмотра прошлых передач нет.'
+        self.channel_hint.configure(text=hint)
         dates = result.get('dates', [])
         if self.provider == 'ontvtime' and dates:
             values = [datetime.fromisoformat(day).strftime('%d.%m.%Y') for day in reversed(dates)]
@@ -510,7 +522,7 @@ class ArchivePanel(ctk.CTkFrame):
         if self._seek_id:
             self.after_cancel(self._seek_id)
             self._seek_id = None
-        if not self._active or self._selected is None:
+        if not self._active or self._selected is None or self._archive_watch_state() == 'disabled':
             return
         try:
             value = self.position.get().strip()
@@ -594,7 +606,7 @@ class ArchivePanel(ctk.CTkFrame):
             self.message.configure(text='Дождитесь первого кадра, чтобы поставить метку.', text_color=self.c['yellow'])
 
     def _download(self):
-        if self._selected is None:
+        if self._selected is None or self._archive_watch_state() == 'disabled':
             return
         try:
             request = build_interval_request(self._selected, self.start.get(), self.end.get())
@@ -668,7 +680,7 @@ class ArchivePanel(ctk.CTkFrame):
                     dirty = True
                 elif kind == 'preview' and key == self.controller._preview_generation and self._active:
                     self._loading = False
-                    self.watch_btn.configure(text='Смотреть архив', state='normal')
+                    self.watch_btn.configure(text='Смотреть архив', state=self._archive_watch_state())
                     self._play_request = value.request
                     headers = getattr(value, 'headers', {'User-Agent': DEFAULT_UA, 'Referer': value.page_url, 'Origin': BASE_URL})
                     self.preview.show(value.request.channel.name, value.manifest_url, headers,
@@ -678,7 +690,7 @@ class ArchivePanel(ctk.CTkFrame):
                                            text_color=self.c['text_secondary'])
                 elif kind == 'preview_error' and key == self.controller._preview_generation:
                     self._loading = False
-                    self.watch_btn.configure(text='Смотреть архив', state='normal')
+                    self.watch_btn.configure(text='Смотреть архив', state=self._archive_watch_state())
                     self.preview.clear('Архив не подключён')
                     self.clock.configure(text='Нет кадров')
                     self.message.configure(text=value, text_color=self.c['yellow'])
@@ -727,7 +739,7 @@ class ArchivePanel(ctk.CTkFrame):
         self.preview.clear()
         self._play_request = None
         self._loading = False
-        self.watch_btn.configure(text='Смотреть архив', state='normal')
+        self.watch_btn.configure(text='Смотреть архив', state=self._archive_watch_state())
 
     def begin_shutdown(self):
         self._running = False

@@ -58,7 +58,10 @@ class Recorder:
         headers.update(channel.get('headers') or {})
         return headers
     
-    def __init__(self, history=None, auto_join=True):
+    def __init__(self, history=None, auto_join=True, *, qa_segment_mode=False, qa_segment_fixture=False, live_segment_mode=False):
+        self._qa_segment_mode = qa_segment_mode
+        self._live_segment_mode = live_segment_mode
+        self._qa_segment_fixture = qa_segment_fixture
         self.auto_join = auto_join
         self.history = history
         self.network_status = None
@@ -67,6 +70,7 @@ class Recorder:
         self._sleep_guard = SleepInhibitor(on_error=self._power_notice)
         self._screen_guard = SleepInhibitor(on_error=self._power_notice, keep_display_awake=True)
         self.tasks: Dict[str, RecordingTask] = {}
+        self._r24_groups: dict[tuple, dict[str, RecordingTask]] = {}
         self._lock = threading.RLock()
         self._timer_thread: Optional[threading.Thread] = None
         self._running = False
@@ -366,6 +370,40 @@ class Recorder:
             process, task, stall, lambda: self._progress_changed(task), deadline)
         task.progress_monitor.start()
 
+    def _select_segment_mode(self, url, is_live, audio_url, seek_seconds, headers, *, previous=False, origin=None, expect_audio=True):
+        if not (self._live_segment_mode or self._qa_segment_mode) or not is_live or audio_url or seek_seconds:
+            return False
+        from core.live_hls_segments import safe_url, UnsupportedPlaylist, supports_clear_playlist, _request_headers
+        try:
+            safe_url(url, local_fixture=self._qa_segment_fixture, origin=origin)
+            headers = _request_headers(headers or {}, url, origin or url)
+            return bool(not self._live_segment_mode or supports_clear_playlist(url, headers,
+                local_fixture=self._qa_segment_fixture, previously_supported=previous, verify_tracks=True, expect_audio=expect_audio))
+        except UnsupportedPlaylist:
+            return False
+
+    def _launch_recording_process(self, task, command, *, after_pause=False):
+        """Preserve the original FFmpeg template for retries and source refresh."""
+        if not getattr(task, 'segment_mode', False):
+            task.segment_bridge = None
+            return subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE), command
+        from core.live_segment_bridge import SegmentBridge
+        index = command.index('-i')
+        url = command[index+1]
+        duration = min(86400.,float(command[command.index('-t')+1])) if '-t' in command else 86400.
+        actual = [command[0], '-y', '-hide_banner', '-loglevel', 'warning',
+                  '-progress', 'pipe:1', '-nostats', '-f', 'mpegts', '-i', 'pipe:0', *command[index+2:]]
+        process = subprocess.Popen(actual, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            task.segment_bridge = SegmentBridge(process, url, Path(command[-1]+'.segments'),
+                headers=getattr(task, "segment_headers", task.headers) or {}, duration=duration, start_back=1 if after_pause else 3,
+                local_fixture=self._qa_segment_fixture, retain_segments=not self._live_segment_mode)
+            task.segment_bridge.start()
+        except Exception:
+            process.terminate(); process.wait(timeout=5)
+            raise
+        return process, actual
+
     def _retry_allowed(self, task):
         return (task.is_live and not task.stop_requested and not task.storage_error
                 and not self._closing
@@ -383,16 +421,42 @@ class Recorder:
             task.storage_error = 'Папка или свободное место не позволяют возобновить запись'
             return False
         cmd = list(task.command)
-        if not task.audio_url:
-            fresh_url = resolve_variant_url(task.source_stream_url, request_headers=task.headers)
-            # Rebuild HLS input options as the refreshed URL can point to another CDN.
-            input_index = cmd.index('-i')
-            old_opts = recording_hls_opts(cmd[input_index+1], live=True)
-            cmd[input_index+1] = fresh_url
-            if old_opts or '.m3u8' in fresh_url.lower():
-                start = cmd.index('-rw_timeout') + 2
-                cmd[start:start+len(old_opts)] = recording_hls_opts(fresh_url, live=True)
-            task.stream_url = fresh_url
+        headers = task.headers
+        source_url = task.source_stream_url
+        fresh_url, fresh_audio = task.stream_url, task.audio_url
+        if task.refresh_live_source is not None:
+            try:
+                info = task.refresh_live_source()
+            except Exception:
+                logger.warning("Recorder: ошибка обновления ссылки эфира '%s'", task.channel_name)
+                return False
+            if not info.ok or not info.video_url or info.audio_url:
+                logger.warning("Recorder: не удалось обновить ссылку эфира '%s'", task.channel_name)
+                return False
+            source_url = info.video_url
+            headers = info.headers or headers
+            cmd[cmd.index('-headers') + 1] = ''.join(f"{key}: {value}\r\n" for key, value in headers.items())
+            self._history_event(task, 'live_source_refreshed', {'part': task.part_number + 1})
+        if task.r24_reserve:
+            fresh_url = resolve_variant_url(source_url, request_headers=headers, fresh_live=True)
+            if task.source_audio_url:
+                fresh_audio = resolve_variant_url(task.source_audio_url, request_headers=headers, fresh_live=True)
+            if not fresh_url or (task.source_audio_url and not fresh_audio):
+                logger.warning("Р24: резерв '%s' пока не отдал актуальные плейлисты", task.channel_name)
+                return False
+            self._history_event(task, 'live_source_refreshed', {
+                'part': task.part_number + 1, 'separate_audio': bool(fresh_audio),
+            })
+        elif not task.audio_url:
+            fresh_url = resolve_variant_url(source_url, request_headers=headers)
+
+        inputs = [index for index, value in enumerate(cmd) if value == '-i']
+        urls = [fresh_url, fresh_audio] if task.audio_url else [fresh_url]
+        for index, url in reversed(list(zip(inputs, urls))):
+            old_opts = recording_hls_opts(cmd[index + 1], live=True)
+            option_start = max(i for i in range(index) if cmd[i] == '-rw_timeout') + 2
+            cmd[index + 1] = url
+            cmd[option_start:option_start + len(old_opts)] = recording_hls_opts(url, live=True)
         if after_pause:
             # Resume at the newest HLS segment rather than buffered DVR content.
             for index, value in enumerate(cmd[:-1]):
@@ -403,6 +467,8 @@ class Recorder:
             cmd[index+1] = str(remaining)
         elif remaining is not None and task.source != 'schedule':
             cmd[-1:-1] = ['-t', str(remaining)]
+        segment_mode = self._select_segment_mode(fresh_url, task.is_live, fresh_audio, task.clip_start_seconds,
+                                                 headers, previous=(getattr(task, 'segment_mode', False) and fresh_url == task.stream_url and bool(getattr(getattr(task,'part_probe',None),'has_video',False)) and (not task.expected_audio or bool(getattr(getattr(task,'part_probe',None),'has_audio',False)))), origin=source_url, expect_audio=task.expected_audio is not False)
         capture, marker = prepare_recording(output, uuid.uuid4().hex)
         cmd[-1] = str(capture)
         try:
@@ -411,8 +477,18 @@ class Recorder:
                         or (task.deadline is not None and time.time() >= task.deadline)):
                     release_recording(marker)
                     return False
-                process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                task.headers = headers
+                task.segment_mode = segment_mode
+                if segment_mode:
+                    from core.live_hls_segments import _request_headers
+                    task.segment_headers = _request_headers(headers or {}, fresh_url, source_url)
+                process, actual_cmd = self._launch_recording_process(task, cmd, after_pause=after_pause)
                 task.process = process
+                task.command = list(cmd)
+                task.headers = headers
+                task.stream_url = fresh_url
+                task.audio_url = fresh_audio
+                task.source_stream_url = source_url
                 task.part_started_wall = time.time()
                 task.part_ended_wall = None
                 task.part_number += 1
@@ -430,7 +506,7 @@ class Recorder:
                 task.connection_state = 'connecting'
                 task.phase = 'connecting'
             self._history_event(task, 'part_started', {'number': task.part_number}, state='connecting')
-            self._process_started(task, cmd)
+            self._process_started(task, actual_cmd)
             self._watch_task_disk(task)
             self._watch_task_progress(task)
             self._start_snapshot_stream(task)
@@ -440,6 +516,35 @@ class Recorder:
             release_recording(marker)
             logger.exception('Recorder: не удалось запустить следующую часть')
             return False
+
+    def _retry_part(self, task):
+        delays = progress_policy.RETRY_DELAYS
+        keep_retrying = (task.r24_reserve or task.r24_window is not None
+                         or (task.deadline is not None and task.refresh_live_source is not None))
+        while not task.stop_requested and not self._closing:
+            if task.retry_count >= len(delays) and not keep_retrying:
+                task.recovery_exhausted = True
+                return False
+            if task.deadline is not None and time.time() >= task.deadline:
+                return False
+            delay = delays[min(task.retry_count, len(delays) - 1)]
+            task.retry_count += 1
+            task.connection_state = task.phase = 'retrying'
+            self._history_event(task, 'retry_scheduled', {
+                'attempt': task.retry_count, 'delay': delay, 'reason': task.error_message,
+                'internet_check_used': False,
+            }, state='retrying')
+            task.result_status = task.success = None
+            self._notify_ui()
+            if task.deadline is not None:
+                delay = min(delay, max(0, task.deadline - time.time()))
+            if task.retry_cancel.wait(delay) or task.stop_requested or self._closing:
+                return False
+            if self._restart_part(task):
+                return True
+            if (task.refresh_live_source is None and not keep_retrying) or task.storage_error:
+                return False
+        return False
 
     def set_ui_callback(self, callback: Callable):
         """Регистрирует callback для обновления UI (вызывается из любого потока).
@@ -494,7 +599,9 @@ class Recorder:
                        expected_duration_seconds: Optional[float] = None,
                        prepared_stream_url: Optional[str] = None,
                        scheduled_start: Optional[datetime] = None,
-                       channel_id: Optional[str] = None) -> str:
+                       channel_id: Optional[str] = None,
+                       refresh_live_source: Optional[Callable] = None,
+                       r24_window: Optional[tuple[datetime, Optional[datetime]]] = None) -> str:
         with self._lock:
             if self._closing:
                 logger.warning(f"Recorder: запуск '{channel_name}' отклонён — приложение закрывается")
@@ -633,7 +740,17 @@ class Recorder:
             ]
 
         task = RecordingTask(task_id, channel_name, stream_url, str(output_file), source)
+        task.segment_mode = self._select_segment_mode(stream_url, is_live_channel, audio_url, seek_seconds, headers_dict, origin=source_stream_url, expect_audio=expect_audio if expect_audio is not None else bool(audio_url or is_live_channel))
+        if task.segment_mode:
+            from core.live_hls_segments import _request_headers
+            task.segment_headers = _request_headers(headers_dict, stream_url, source_stream_url)
         task.channel_id = channel_id
+        task.refresh_live_source = refresh_live_source
+        task.r24_window = r24_window
+        task.r24_reserve = is_live_channel and (
+            (channel_name == 'Россия 24 · Смотрим' and 'stream.smotrim.ru/' in source_stream_url)
+            or (channel_name == 'Россия 24' and '.cdn.ngenix.net/' in source_stream_url))
+        task.source_audio_url = audio_url
         task.on_complete = on_complete
         task.headers = headers_dict
         task.audio_url = audio_url
@@ -665,18 +782,20 @@ class Recorder:
                     task.recovery_marker.unlink(missing_ok=True)
                     return ""
                 self._sleep_guard.acquire(task.task_id)
-                task.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                task.process, actual_cmd = self._launch_recording_process(task, cmd)
                 task.is_recording = True
                 task.start_time = time.time()
                 task.part_started_wall = task.start_time
                 task.started_at = datetime.now()
                 self.tasks[task_id] = task
+                if task.r24_window is not None:
+                    self._r24_groups.setdefault(task.r24_window, {})[task.channel_name] = task
             
             logger.info(f"Recorder: Начата запись '{channel_name}' → {output_file} (source: {source})")
             
             self._history_event(task, 'session_created', state='connecting')
             self._history_event(task, 'started', state='connecting')
-            self._process_started(task, cmd)
+            self._process_started(task, actual_cmd)
             self._watch_task_disk(task)
             self._watch_task_progress(task)
             wait_thread = threading.Thread(target=self._wait_for_task, args=(task,), daemon=False)
@@ -1000,6 +1119,12 @@ class Recorder:
                 task.browser_proc.terminate()
             self._notify_ui()
 
+        if (task and initiator == 'user' and task.r24_window and task.r24_window[1] is None
+                and task.channel_name == 'Россия 24 · RUTUBE'):
+            for reserve in self.get_all_tasks():
+                if reserve.task_id != task_id and reserve.r24_window == task.r24_window:
+                    self.stop_recording(reserve.task_id, initiator='r24_group')
+
     def schedule_stop(self, task_id: str, delay_seconds: float):
         """Регистрирует отменяемый таймер остановки записи."""
         def stop_from_timer():
@@ -1124,22 +1249,7 @@ class Recorder:
                     continue
                 if not self._retry_allowed(task):
                     break
-                if task.retry_count >= len(progress_policy.RETRY_DELAYS):
-                    task.recovery_exhausted = True
-                    break
-                delay = progress_policy.RETRY_DELAYS[task.retry_count]
-                task.retry_count += 1
-                task.connection_state = 'retrying'
-                task.phase = 'retrying'
-                self._history_event(task, 'retry_scheduled', {'attempt': task.retry_count, 'delay': delay, 'reason': task.error_message,
-                                                               'internet_check_used': False}, state='retrying')
-                task.result_status = task.success = None
-                self._notify_ui()
-                if task.deadline is not None:
-                    delay = min(delay, max(0, task.deadline-time.time()))
-                if task.retry_cancel.wait(delay) or task.stop_requested or self._closing:
-                    break
-                if not self._restart_part(task):
+                if not self._retry_part(task):
                     break
             if task.retry_count or task.pause_count:
                 # A later good part cannot hide a gap or loss in an earlier part.
@@ -1181,6 +1291,61 @@ class Recorder:
             if timer:
                 timer.cancel()
             self._notify_ui()
+            if task.r24_window is not None:
+                self._recover_r24_window(task.r24_window)
+
+    def _recover_r24_window(self, window):
+        from core.r24_recovery import PRIMARY, RESERVES, SOURCES, make_plan, recorded_parts, render
+
+        with self._lock:
+            tasks = self._r24_groups.get(window, {})
+            if tasks.keys() != SOURCES or any(item.recovering or item.is_recording
+                                               or item.result_status is None for item in tasks.values()):
+                return
+            self._r24_groups.pop(window)
+            main = tasks[PRIMARY]
+            if main.r24_recovery_started or main.result_status != PARTIAL or main.pause_count or self._closing:
+                return
+            main.r24_recovery_started = True
+
+        def recover():
+            self._sleep_guard.acquire(main.task_id)
+            try:
+                primary = recorded_parts(main.parts)
+                backups = [part for name in RESERVES for part in recorded_parts(tasks[name].parts)]
+                if not primary or not backups:
+                    return
+                end = window[1].timestamp() if window[1] else main.finished_at.timestamp()
+                if main.stop_timestamp:
+                    end = min(end, main.stop_timestamp)
+                missing_tail = max(0., end - primary[-1].wall - primary[-1].duration)
+                cuts, replaced = make_plan(primary, backups, tail=missing_tail)
+                if not cuts or replaced <= 0:
+                    logger.warning('Р24: совпадающее продолжение в резервных записях не подтверждено')
+                    return
+                base = Path(main.base_output_path)
+                output = base.with_name(f'{base.stem}_recovered.mp4')
+                probe = render(cuts, output)
+                with self._lock:
+                    main.output_path = main.merged_path = str(output)
+                    main.final_duration = main.actual_seconds = probe.video_duration
+                    if main.expected_seconds is not None:
+                        main.missing_seconds = max(0., main.expected_seconds - probe.video_duration)
+                    main.error_message = (f'Из резервной записи восстановлено {replaced:.2f} с. '
+                                          'Исходные части сохранены.')
+                try:
+                    self._history_event(main, 'r24_recovered', {'seconds': replaced, 'path': str(output)})
+                finally:
+                    if self.history is not None:
+                        self.history.release(main.task_id)
+                logger.info('Р24: восстановлено %.2f с, сохранено %s', replaced, output)
+                self._notify_ui()
+            except Exception:
+                logger.exception('Р24: не удалось восстановить запись из резерва. Исходные части сохранены.')
+            finally:
+                self._sleep_guard.release(main.task_id)
+
+        threading.Thread(target=recover, daemon=True, name='R24Recovery').start()
 
     def _auto_join_parts(self, task):
         if not self.auto_join or len(task.parts) < 2 or task.merged_path:
@@ -1255,6 +1420,18 @@ class Recorder:
         stderr_thread.start()
         task.process.wait()
         task.part_ended_wall = time.time()
+        bridge = getattr(task, 'segment_bridge', None)
+        segment_error = None
+        if bridge is not None:
+            report = bridge.close()
+            segment_error = bridge.error
+            self._diagnostic_event(task, 'segment_bridge_result', {
+                'requested': len(report['requested_sequences']) if report else None,
+                'saved': len(report['saved_sequences']) if report else None,
+                'missing': len(report['missing_sequences']) if report else None,
+                'emitted': report.get('emitted_sequences') if report else None,
+                'retries': report.get('retry_counts') if report else None,
+                'error': segment_error})
         if task.progress_monitor:
             task.progress_monitor.close()
         if task.disk_guard:
@@ -1287,7 +1464,7 @@ class Recorder:
         self._notify_ui()
         # При штатной остановке кнопкой/таймером код зависит от платформы и
         # сигнала; окончательное качество всё равно определит ffprobe ниже.
-        process_ok = (returncode in (0, 255) or task.stop_requested) and not task.storage_error and not task.stalled
+        process_ok = (returncode in (0, 255) or task.stop_requested) and not task.storage_error and not task.stalled and not segment_error
         output_file = Path(task.output_path)
         with self._lock:
             closing = self._closing
@@ -1349,6 +1526,8 @@ class Recorder:
                 logger.info(f"Recorder: Запись '{task.channel_name}' завершена успешно")
         elif result_status == PARTIAL:
             reasons = list(assessment.reasons)
+            if segment_error:
+                reasons.append('Неполная последовательность сегментов: ' + segment_error)
             if task.stalled:
                 reasons.append('Запись остановлена: поток перестал продвигаться')
             if task.storage_error:

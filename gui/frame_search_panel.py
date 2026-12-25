@@ -15,6 +15,7 @@ from PIL import Image, ImageOps
 from core.frame_search import preview_frame, search
 from core.media_probe import probe_media
 from core.qr_search import export_clip
+from utils.tk_helpers import bind_row_delete
 from utils.config import Config
 from utils.tk_helpers import bind_cyrillic_layout_shortcuts
 
@@ -246,6 +247,8 @@ class FrameSearchPanel(ctk.CTkFrame):
             ctk.CTkLabel(cell, image=thumb, text='').pack(side='left', padx=3)
             self.button(cell, text=f'{index+1} ×', width=36,
                           command=lambda i=index: self.remove_sample(i)).pack(side='left', padx=3)
+
+            bind_row_delete(cell, lambda i=index: self.remove_sample(i), self.colors['accent'])
 
     def remove_sample(self, index):
         if not self.worker:

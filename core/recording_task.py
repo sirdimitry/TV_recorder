@@ -47,6 +47,11 @@ class RecordingTask:
         self.is_live = False
         self.recovering = False
         self.stalled = False
+        self.refresh_live_source: Optional[Callable] = None
+        self.r24_window = None
+        self.r24_reserve = False
+        self.source_audio_url: Optional[str] = None
+        self.r24_recovery_started = False
         self.retry_count = 0
         self.retry_cancel = threading.Event()
         self.deadline = None
@@ -115,19 +120,23 @@ class RecordingTask:
         self.speed_factor: Optional[float] = None
         self.screen_capture_has_audio: bool = True
     
+    def get_active_elapsed_time(self) -> int:
+        end = self.pause_time if self.is_paused else time.time()
+        return max(0, int(end - self.start_time - self.total_paused_duration)) if self.start_time else 0
+
     def get_elapsed_time(self) -> int:
         if not self.is_recording and self.final_duration > 0:
             return self.final_duration
         if not self.is_recording:
             return 0
-        if self.is_paused:
-            return int(self.pause_time - self.start_time - self.total_paused_duration)
-        return int(time.time() - self.start_time - self.total_paused_duration)
+        return self.get_active_elapsed_time()
     
     def format_elapsed_time(self) -> str:
         durations = [part.get('container_duration') for part in self.parts
                      if part.get('status') in ('completed', 'partial')]
-        if self.result_status is not None and not self.is_recording and not self.recovering and durations and all(
+        if self.r24_recovery_started and self.output_path.endswith('_recovered.mp4'):
+            seconds = int(self.final_duration + .5)
+        elif self.result_status is not None and not self.is_recording and not self.recovering and durations and all(
                 duration is not None for duration in durations):
             seconds = int(sum(durations) + 0.5)
         else:

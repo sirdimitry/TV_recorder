@@ -82,7 +82,7 @@ class AppWindow:
             logger.exception('История записей недоступна')
             history = None
             messagebox.showwarning('История записей', 'Не удалось открыть историю. Запись медиа остаётся доступной.', parent=self.root)
-        self.recorder = Recorder(history=history)
+        self.recorder = Recorder(history=history, live_segment_mode=True)
         self._starting_channels = set()
         self.recorder.history_error_callback = lambda text: self.root.after(
             0, lambda: not self._closing and messagebox.showwarning('История записей', text, parent=self.root))
@@ -593,6 +593,7 @@ class AppWindow:
                                     lambda _: None, self.schedule_panel.set_news_jobs,
                                     self._sync_news_downloads)
         self.schedule_panel.open_news_job = self.news_panel.open_scheduled
+        self.schedule_panel.delete_news_job = self.news_panel.delete_scheduled
 
     def _sync_news_downloads(self, engine):
         from pathlib import Path
@@ -761,10 +762,18 @@ class AppWindow:
         self.recorder.remove_completed_tasks()
         self.recording_panel.refresh()
 
-    def _record_channel_now(self, name: str, channel: Dict):
+    def _record_channel_now(self, name: str, channel: Dict, *, r24_window=None):
         """Мгновенная запись выбранного канала по кнопке записи у канала"""
         if name in self._starting_channels or self.recorder.find_active_task_id(name):
             return
+        reserves = []
+        if name == 'Россия 24 · RUTUBE' and channel.get('live_page') and r24_window is None:
+            from core.r24_recovery import RESERVES
+            by_name = {item['name']: item for item in self.storage.get_channels()}
+            if all(reserve in by_name and reserve not in self._starting_channels
+                   and not self.recorder.find_active_task_id(reserve) for reserve in RESERVES):
+                r24_window = (datetime.now(), None)
+                reserves = [by_name[reserve] for reserve in RESERVES]
         output = str(self.recorder.build_output_path(name))
         self._starting_channels.add(name)
         self.recording_panel.set_channel_connecting(name, True)
@@ -772,11 +781,20 @@ class AppWindow:
 
         def start():
             try:
+                page = channel.get('live_page')
+                refresh = (lambda: resolve_link(page, timeout=8)) if page else None
+                info = refresh() if refresh else None
+                if info is not None and (not info.ok or not info.video_url or info.audio_url):
+                    if r24_window is None:
+                        raise RuntimeError('Не удалось получить прямой поток со страницы эфира')
+                    # The group stays active while the public page is temporarily unavailable.
+                    info = None
                 task_id = self.recorder.start_recording(
-                    name, channel['url'], output, source="manual", channel_id=channel.get('id'),
+                    name, info.video_url if info else channel['url'], output, source="manual", channel_id=channel.get('id'),
                     on_complete=self._on_record_complete,
                     audio_url=channel.get('audio_url'),
-                    extra_headers=self.recorder.channel_headers(channel),
+                    extra_headers=info.headers if info else self.recorder.channel_headers(channel),
+                    refresh_live_source=refresh, r24_window=r24_window,
                     is_live_channel=True, expect_audio=channel.get('expect_audio', True),
                 )
                 if task_id:
@@ -793,6 +811,8 @@ class AppWindow:
             self.recording_panel.set_channel_connecting(name, False)
             self.channel_list.set_record_starting(name, False)
 
+        for reserve in reserves:
+            self._record_channel_now(reserve['name'], reserve, r24_window=r24_window)
         threading.Thread(target=start, daemon=True).start()
 
     def _record_link_now(self, name: str, link: Dict, stop_after: Optional[float] = None,
@@ -814,6 +834,13 @@ class AppWindow:
         браузер (screen-capture фолбэк) не умеет перематывать открывшуюся
         страницу и просто пишет с того места, с которого сама начнёт
         воспроизведение."""
+        page = link.get('url', '').rstrip('/')
+        if name == 'Россия 24 · RUTUBE' and page and not (stop_after or seek_seconds):
+            channel = next((item for item in self.storage.get_channels()
+                            if item.get('name') == name and item.get('live_page', '').rstrip('/') == page), None)
+            if channel:
+                self._record_channel_now(name, channel)
+                return
         output = str(self.recorder.build_output_path(name))
         clip_end_seconds = (seek_seconds or 0) + stop_after if stop_after else None
         clip_range_text = None
@@ -873,13 +900,16 @@ class AppWindow:
                     self.notifier.send("❌ Ошибка записи", channel_name)
 
             try:
-                info = resolve_link(link.get('url', ''))
+                page = link.get('url', '')
+                info = resolve_link(page)
                 if info.ok:
+                    refresh = (lambda: resolve_link(page, timeout=8)) if info.is_live and not info.audio_url else None
                     task_id = self.recorder.start_recording(
                         name, info.video_url, output, source="manual",
                         on_complete=on_task_complete, audio_url=info.audio_url,
                         extra_headers=info.headers, seek_seconds=seek_seconds,
                         clip_end_seconds=clip_end_seconds, duration_limit_seconds=stop_after,
+                        is_live_channel=refresh is not None, refresh_live_source=refresh,
                         expected_duration_seconds=(stop_after if stop_after is not None else
                             max(0, info.duration-(seek_seconds or 0)) if info.duration is not None else None),
                     )

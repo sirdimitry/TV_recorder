@@ -96,38 +96,49 @@ def recording_hls_opts(url: str, live: bool) -> list:
 def resolve_variant_url(url: str, user_agent: str = 'Mozilla/5.0', referer: Optional[str] = None,
                          target_height: int = TARGET_HEIGHT,
                          target_bitrate_kbps: int = TARGET_BITRATE_KBPS,
-                         request_headers: Optional[dict] = None) -> str:
+                         request_headers: Optional[dict] = None,
+                         *, fresh_live: bool = False) -> Optional[str]:
     """Возвращает URL наиболее подходящего варианта HLS для мастер-плейлиста,
     либо исходный URL без изменений, если это не мастер-плейлист или
-    что-то пошло не так (сеть, парсинг) — тогда просто ничего не меняем."""
+    что-то пошло не так. В режиме fresh_live устаревшие и недоступные
+    плейлисты отклоняются, а относительный вариант учитывает редирект."""
     if not url or '.m3u8' not in url:
-        return url
+        return None if fresh_live else url
 
     headers = {'User-Agent': user_agent}
     if referer:
         headers['Referer'] = referer
     if request_headers:
         headers.update(request_headers)
+    if fresh_live:
+        headers['Cache-Control'] = 'no-cache'
     text = None
+    manifest_url = url
     last_error = None
-    for attempt in range(3):
+    for attempt in range(1 if fresh_live else 3):
         try:
             resp = requests.get(url, timeout=5, headers=headers)
             if resp.status_code == 200:
                 text = resp.text
+                if isinstance(getattr(resp, 'url', None), str) and resp.url:
+                    manifest_url = resp.url
                 break
             last_error = f'HTTP {resp.status_code}'
             if resp.status_code not in (408, 425, 429) and resp.status_code < 500:
                 break
         except Exception as error:
             last_error = error
-        if attempt < 2:
+        if not fresh_live and attempt < 2:
             time.sleep(0.5 * (attempt + 1))
     if text is None:
         logger.debug(f"StreamResolver: не удалось получить плейлист для выбора качества: {last_error}")
-        return url
+        return None if fresh_live else url
 
+    if fresh_live and (not text.lstrip().startswith('#EXTM3U') or '#EXT-X-ENDLIST' in text):
+        return None
     if '#EXT-X-STREAM-INF' not in text:
+        if fresh_live:
+            return manifest_url if '#EXTINF:' in text else None
         return url  # не мастер-плейлист — выбирать не из чего
 
     lines = [l.strip() for l in text.strip().split('\n')]
@@ -144,7 +155,7 @@ def resolve_variant_url(url: str, user_agent: str = 'Mozilla/5.0', referer: Opti
             variants.append((bandwidth, height, variant_url))
 
     if not variants:
-        return url
+        return None if fresh_live else url
 
     budget_bps = target_bitrate_kbps * 1000
     # Сначала сузим до вариантов не выше целевой высоты (если она известна).
@@ -156,7 +167,7 @@ def resolve_variant_url(url: str, user_agent: str = 'Mozilla/5.0', referer: Opti
     within_budget = [v for v in pool if v[0] <= budget_bps]
     chosen = max(within_budget, key=lambda v: v[0]) if within_budget else min(pool, key=lambda v: v[0])
 
-    chosen_url = urljoin(url, chosen[2])
+    chosen_url = urljoin(manifest_url, chosen[2])
 
     if chosen_url != url:
         logger.info(f"StreamResolver: выбран вариант {chosen[1] or '?'}p / {chosen[0] // 1000} kbps")

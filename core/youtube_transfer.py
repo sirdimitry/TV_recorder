@@ -67,7 +67,7 @@ def main():
              estimated=not bool(data.get('total_bytes')), finished=data.get('status') == 'finished',
              speed=data.get('speed'), eta=data.get('eta'))
 
-    opts = dict(format=selector, outtmpl=str(folder/'media.%(ext)s'), noplaylist=True,
+    opts = dict(format=selector, ignore_no_formats_error=True, outtmpl=str(folder/'media.%(ext)s'), noplaylist=True,
                 continuedl=True, nopart=False, retries=2, fragment_retries=2,
                 skip_unavailable_fragments=False, socket_timeout=20, concurrent_fragment_downloads=1,
                 merge_output_format='mp4', keepvideo=True, overwrites=False,
@@ -76,7 +76,16 @@ def main():
     try:
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
-            if not info or info.get('_type') in ('playlist', 'multi_video') or info.get('is_live'):
+            if info:
+                if __package__:
+                    from core.download_availability import MESSAGES, provider_status
+                else:
+                    from download_availability import MESSAGES, provider_status
+                availability = provider_status(info)
+                if availability in MESSAGES:
+                    raise ValueError(MESSAGES[availability])
+            if (not info or info.get('_type') in ('playlist', 'multi_video')
+                    or not (info.get('requested_formats') or info.get('url'))):
                 raise ValueError('Для паузы требуется отдельное завершённое видео')
             current = identity(info)
             if old and not compatible(old, current):

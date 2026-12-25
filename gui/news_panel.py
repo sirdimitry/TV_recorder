@@ -149,48 +149,71 @@ class NewsPanel(ctk.CTkFrame):
 
     def draw_grid(self, scroll=None):
         c = self.colors
-        canvas = tk.Canvas(self.body, bg=c['bg_primary'], highlightthickness=0)
+        axis, width, header_height, rate = 58, 155, 44, 2.8
+        keys = self.selected_keys()
+        whole, height = width * len(keys), 1440 * rate
+        self.body.grid_columnconfigure(1, weight=1)
+        self.body.grid_rowconfigure(1, weight=1)
+        canvas = tk.Canvas(self.body, bg=c['bg_primary'], highlightthickness=0, width=1, height=1)
+        header = tk.Canvas(self.body, bg=c['bg_secondary'], highlightthickness=0, width=1, height=header_height)
+        clock = tk.Canvas(self.body, bg=c['bg_secondary'], highlightthickness=0, width=axis, height=1)
+        corner = tk.Canvas(self.body, bg=c['bg_secondary'], highlightthickness=0, width=axis, height=header_height)
+        corner.create_text(axis / 2, header_height / 2, text='МСК', fill=c['text_secondary'])
         xbar = ctk.CTkScrollbar(self.body, orientation='horizontal', command=canvas.xview)
         ybar = ctk.CTkScrollbar(self.body, command=canvas.yview)
-        xbar.pack(side='bottom', fill='x')
-        ybar.pack(side='right', fill='y')
-        canvas.pack(fill='both', expand=True)
-        canvas.configure(xscrollcommand=xbar.set, yscrollcommand=ybar.set)
-        canvas.bind('<MouseWheel>', lambda e: canvas.yview_scroll(-max(-4, min(4, e.delta)), 'units'))
-        canvas.bind('<Shift-MouseWheel>', lambda e: canvas.xview_scroll(-max(-4, min(4, e.delta)), 'units'))
-        keys = self.selected_keys()
-        axis, width, top, rate = 58, 155, 44, 2.8
-        whole = axis + width*len(keys)
-        canvas.configure(scrollregion=(0, 0, whole, top+1440*rate))
-        self.grid_canvas, self.grid_day = canvas, self.day
-        self.grid_dimensions = axis, top, rate, whole
+        for widget, row, column in ((corner, 0, 0), (header, 0, 1), (clock, 1, 0),
+                                    (canvas, 1, 1), (xbar, 2, 1), (ybar, 1, 2)):
+            widget.grid(row=row, column=column, sticky='nsew')
+
+        def horizontal(first, last):
+            xbar.set(first, last)
+            header.xview_moveto(first)
+
+        def vertical(first, last):
+            ybar.set(first, last)
+            clock.yview_moveto(first)
+
+        canvas.configure(scrollregion=(0, 0, whole, height),
+                         xscrollcommand=horizontal, yscrollcommand=vertical)
+        header.configure(scrollregion=(0, 0, whole, header_height))
+        clock.configure(scrollregion=(0, 0, axis, height))
+        for widget in (canvas, header, clock):
+            widget.bind('<MouseWheel>', lambda e: canvas.yview_scroll(-max(-4, min(4, e.delta)), 'units'))
+            widget.bind('<Shift-MouseWheel>', lambda e: canvas.xview_scroll(-max(-4, min(4, e.delta)), 'units'))
+        self.grid_canvas, self.grid_day, self.grid_clock = canvas, self.day, clock
+        self.grid_dimensions = axis, 0, rate, whole
+        self.grid_header = header
         self.last_grid_minute = None
         self.grid_cards = []
         self.playhead_dragging = False
-        canvas.bind('<ButtonPress-1>', self.press_playhead)
-        canvas.bind('<B1-Motion>', self.drag_playhead)
-        canvas.bind('<ButtonRelease-1>', self.release_playhead)
+        clock.bind('<ButtonPress-1>', self.press_playhead)
+        clock.bind('<B1-Motion>', self.drag_playhead)
+        clock.bind('<ButtonRelease-1>', self.release_playhead)
         midnight = datetime.combine(self.day, datetime.min.time(), MSK)
-        for hour in range(24):
-            y = top + hour*60*rate
-            canvas.create_line(0, y, whole, y, fill=c['border'])
-            canvas.create_text(8, y+5, text=f'{hour:02}:00', fill=c['text_secondary'], anchor='nw')
+        for minute in range(0, 1440, 15):
+            y = minute * rate
+            tick = axis if minute % 60 == 0 else 14 if minute % 30 == 0 else 7
+            clock.create_line(axis - tick, y, axis, y, fill=c['text_secondary'], tags='time_tick')
+            if minute % 60 == 0:
+                canvas.create_line(0, y, whole, y, fill=c['border'])
+                clock.create_text(7, y + 5, text=f'{minute // 60:02}:00',
+                                  fill=c['text_secondary'], anchor='nw')
         for index, key in enumerate(keys):
-            x = axis+index*width
-            canvas.create_rectangle(x, 0, x+width, top, fill=c['bg_secondary'], outline=c['border'])
+            x = index*width
+            header.create_rectangle(x, 0, x+width, header_height, fill=c['bg_secondary'], outline=c['border'])
             rows = self.day_rows(key)
             text = CHANNEL_NAMES[key]
             if not rows:
                 text += '\nНет сетки'
             elif rows[0][0].hour > 0 or rows[-1][1].date() == self.day:
                 text += '\nНеполная сетка'
-            canvas.create_text(x+7, 7, text=text, fill=c['text_primary'], anchor='nw')
-            canvas.create_line(x, top, x, top+1440*rate, fill=c['border'])
+            header.create_text(x+7, 7, text=text, fill=c['text_primary'], anchor='nw')
+            canvas.create_line(x, 0, x, height, fill=c['border'])
             for start, end, title, news in self.engine.data.guide.get(key, ()):
                 if not news or not start < midnight+timedelta(days=1) or end <= midnight:
                     continue
-                y = top+max(0, (start-midnight).total_seconds()/60)*rate
-                bottom = top+min(1440, (end-midnight).total_seconds()/60)*rate
+                y = max(0, (start-midnight).total_seconds()/60)*rate
+                bottom = min(1440, (end-midnight).total_seconds()/60)*rate
                 card = canvas.create_rectangle(x+2, y, x+width-3, max(y+15, bottom-1),
                                                fill=c['bg_active'], outline=c['border'])
                 caption = canvas.create_text(x+6, y+2, text=f'{start:%H:%M}–{end:%H:%M}  {title}',
@@ -228,18 +251,14 @@ class NewsPanel(ctk.CTkFrame):
         self.update_playhead(force=True)
 
     def press_playhead(self, event):
-        canvas = self.grid_canvas
-        axis, top, _, _ = self.grid_dimensions
-        x, y = canvas.canvasx(event.x), canvas.canvasy(event.y)
-        if x <= axis and y >= top:
-            self.playhead_dragging = True
-            return self.drag_playhead(event)
+        self.playhead_dragging = True
+        return self.drag_playhead(event)
 
     def drag_playhead(self, event):
         if not self.playhead_dragging:
             return
-        _, top, rate, _ = self.grid_dimensions
-        self.selected_minute = min(1439, max(0, round((self.grid_canvas.canvasy(event.y)-top)/rate)))
+        _, _, rate, _ = self.grid_dimensions
+        self.selected_minute = min(1439, max(0, round(self.grid_clock.canvasy(event.y)/rate)))
         self.update_playhead(force=True)
         return 'break'
 
@@ -258,6 +277,8 @@ class NewsPanel(ctk.CTkFrame):
             return
         self.last_grid_minute = stamp
         canvas.delete('playhead')
+        clock = self.grid_clock
+        clock.delete('playhead')
         axis, top, rate, whole = self.grid_dimensions
         c = self.colors
         picked = (datetime.combine(self.day, datetime.min.time(), MSK) + timedelta(minutes=minute)
@@ -271,10 +292,10 @@ class NewsPanel(ctk.CTkFrame):
         if minute is None:
             return
         y = top + minute * rate
-        canvas.create_line(axis, y, whole, y, fill=c['accent'], width=2, tags='playhead')
+        canvas.create_line(0, y, whole, y, fill=c['accent'], width=2, tags='playhead')
         label = f'{minute//60:02}:{minute%60:02}'
-        canvas.create_rectangle(2, y-10, axis-3, y+10, fill=c['accent'], outline='', tags='playhead')
-        canvas.create_text(axis/2, y, text=label, fill=c['accent_text'], tags='playhead')
+        clock.create_rectangle(2, y-10, axis-3, y+10, fill=c['accent'], outline='', tags='playhead')
+        clock.create_text(axis/2, y, text=label, fill=c['accent_text'], tags='playhead')
 
     def request(self):
         if not self.change_day():
@@ -446,6 +467,10 @@ class NewsPanel(ctk.CTkFrame):
                        +'\n'+'\n'.join(attempt.get('source_errors',[]))+'\n\n')
         box.configure(state='disabled')
 
+    def delete_scheduled(self, job_id):
+        if self.engine.remove_scheduled(job_id):
+            self.on_schedule(self.engine.data.jobs)
+
     def open_scheduled(self, job_id):
         job = next((item for item in self.engine.data.jobs if item['id'] == job_id), None)
         if job and job['state'] in {'planned', 'waiting', 'Ошибка', 'Частично'}:
@@ -563,11 +588,14 @@ class NewsPanel(ctk.CTkFrame):
                 begin,finish=times(result)
                 if finish and finish<=begin:
                     raise ValueError('Конец должен быть позже начала. Для перехода через полночь укажите следующую дату.')
+                mode = mode_for(result, datetime.now(MSK))
+                action_button.configure(text=actions_by_mode[mode], state='normal')
                 live,archives=self.engine.sources(result['channel'], result.get('stream'))
                 status.configure(text=f'{begin:{STAMP}} → {finish.strftime(STAMP) if finish else "ожидает EPG"} МСК'
                     f' · {mode_for(result,datetime.now(MSK))}\n'
                     f'В каталогах · эфир: {live[0]["name"] if live else "нет"} · архив: {archives[0].name if archives else "нет"}')
             except (ValueError,ZoneInfoNotFoundError) as error:
+                action_button.configure(state='disabled')
                 status.configure(text=str(error))
 
         def check_archive():
@@ -652,6 +680,12 @@ class NewsPanel(ctk.CTkFrame):
             except (ValueError,ZoneInfoNotFoundError) as error:
                 status.configure(text=str(error))
 
+        actions_by_mode = {
+            'Архив': 'Добавить в загрузки',
+            'Прямой эфир': 'Записать эфир',
+            'Планировщик': 'Добавить в расписание',
+        }
+
         def save():
             try:
                 result=proposal()
@@ -661,6 +695,18 @@ class NewsPanel(ctk.CTkFrame):
             except (ValueError,ZoneInfoNotFoundError) as error:
                 status.configure(text=str(error))
                 return
+            self.engine.tick()
+            if self.on_schedule:
+                self.on_schedule(self.engine.data.jobs)
+            if self.on_downloads:
+                self.on_downloads(self.engine)
+            saved = replacing if replacing is not None else result
+            destination = saved.get('destination')
+            message = {'archive': 'Задание добавлено в «Загрузки».',
+                       'live': 'Задание добавлено в «Эфир и записи».',
+                       'schedule': 'Задание добавлено в расписание.'}
+            confirmation = message.get(destination, 'Задание добавлено в расписание.')
+            self.message.configure(text=' '.join(filter(None, (confirmation, saved.get('error')))))
             window.destroy()
             self.draw()
 
@@ -669,7 +715,10 @@ class NewsPanel(ctk.CTkFrame):
         actions.pack(fill='x',padx=12,pady=10)
         self.button(actions,'Взять из сетки',take_epg,120).pack(side='left',padx=3)
         self.button(actions,'Сдвинуть с той же длиной',move,185).pack(side='left',padx=3)
-        self.button(actions,'Сохранить',save,105).pack(side='right',padx=3)
+        action_button = ctk.CTkButton(actions, text='Добавить в расписание', command=save,
+                                      width=170, fg_color=self.colors['accent'],
+                                      text_color=self.colors['accent_text'])
+        action_button.pack(side='right', padx=3)
         for field in items:
             field.bind('<KeyRelease>',changed)
         def change_channel(*_):

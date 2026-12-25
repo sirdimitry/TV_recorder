@@ -17,7 +17,8 @@ import httpx
 import truststore
 
 from core.archive_media import resolve_public
-from core.archive_media import ArchiveProgress as EncodeProgress, ArchiveCanceled as _StoppedByUser, _probe_duration, _run_auto_video
+from core.archive_media import (ArchiveProgress as EncodeProgress, ArchiveCanceled as _StoppedByUser,
+                                _probe_duration, archive_copy_start, copy_archive_clip)
 _NO_WINDOW_KWARGS = {}
 from utils.logger import logger
 DEFAULT_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/17.0 Safari/605.1.15"
@@ -382,10 +383,10 @@ class ArchiveSession:
         # Each archive block can reset/jump its MPEG-TS timestamps. The trusted,
         # locally generated concat list normalizes them to the playlist timeline.
         progress.stage = "Сборка видео"
-        remuxed = work_dir / "archive_input.mp4"
+        remuxed = work_dir / "archive_input.mkv"
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-protocol_whitelist", "file,pipe", "-f", "concat", "-safe", "1", "-i", str(source),
-            "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", str(remuxed),
+            "-map", "0:v:0", "-map", "0:a?", "-c", "copy", str(remuxed),
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, **_NO_WINDOW_KWARGS,
         )
         async def drain():
@@ -411,15 +412,12 @@ class ArchiveSession:
         if actual + .5 < plan.request.duration + plan.offset:
             raise ArchiveUnavailable("Архивная запись обрывается до конца интервала.")
         _check_cancel(progress)
-        progress.stage = "Точная обрезка"
-        output = work_dir / "archive.mp4"
-        await _run_auto_video(
-            ["ffmpeg", "-y", "-ss", str(plan.offset), "-i", str(remuxed),
-             "-t", str(plan.request.duration), "-map", "0:v:0", "-map", "0:a:0?"],
-            ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output)],
-            duration=plan.request.duration, progress=progress,
-        )
+        progress.stage = "Сохранение без перекодирования"
+        start, suffix = await archive_copy_start(remuxed, plan.offset)
+        duration = plan.request.duration + plan.offset - start
+        output = work_dir / f"archive{suffix}"
+        await copy_archive_clip(remuxed, output, start, duration, progress)
         actual = await _probe_duration(output)
-        if abs(actual - plan.request.duration) > .5:
-            raise ArchiveSourceError("Не удалось точно подготовить весь запрошенный интервал. Попробуйте позже.")
+        if abs(actual - duration) > .5:
+            raise ArchiveSourceError("Не удалось сохранить весь запрошенный интервал.")
         return output

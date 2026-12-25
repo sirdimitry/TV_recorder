@@ -71,7 +71,9 @@ def summary_label(tasks):
 def card_model(task):
     state = task_state(task)
     label = LABELS[state]
-    if state == 'partial' and task.pause_count and not task.retry_count:
+    if state == 'partial' and getattr(task, 'r24_recovery_started', False) and task.output_path.endswith('_recovered.mp4'):
+        label = 'Восстановлено из резерва'
+    elif state == 'partial' and task.pause_count and not task.retry_count:
         label = 'Сохранено с паузами'
     if state == 'retrying':
         label += f' · попытка {task.retry_count}'

@@ -8,6 +8,7 @@ from PIL import Image
 
 from core.link_resolver import resolve_link
 from gui.download_list import _elide_text
+from utils.tk_helpers import bind_row_delete
 from utils.config import Config
 from utils.icons import get_icon
 from utils.logger import logger
@@ -173,6 +174,7 @@ class LinkList(ctk.CTkFrame):
         row.bind('<Enter>', on_enter)
         row.bind('<Leave>', on_leave)
 
+        bind_row_delete(row, lambda: self._on_delete(name), c['accent'])
         self._resolve_row(name, link, thumb_label, live_dot, status_badge)
 
     def _update_row_width(self, name: str, available_width: int):

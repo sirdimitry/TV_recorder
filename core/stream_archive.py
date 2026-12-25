@@ -32,6 +32,7 @@ class StreamArchiveChannel:
     headers: dict = field(default_factory=dict, repr=False, compare=False)
     provider: str = 'ngenix'
     group: str = 'Мои потоки'
+    supports_archive: bool = True
 
 
 def parse_catalog(text):
@@ -88,6 +89,9 @@ def stream_channels(storage=None):
     storage = storage or Storage()
     result = []
     sources = storage.get_channels()
+    live_360 = next((item for item in sources if item['name'] == '360ТВ'
+                     and urlsplit(item.get('url', '')).scheme in {'http', 'https'}
+                     and urlsplit(item.get('url', '')).hostname), None)
     try:
         extra = json.loads((Config.DATA_DIR / 'archive_streams.json').read_text(encoding='utf-8'))
         if isinstance(extra, list):
@@ -119,6 +123,14 @@ def stream_channels(storage=None):
                 result.append(channel)
                 seen.add(channel.url)
         break
+    regional = next((i for i, channel in enumerate(result)
+                     if channel.name.casefold().startswith('360°-белорецк')), len(result))
+    result = [channel for channel in result
+              if not channel.name.casefold().startswith('360°-белорецк')]
+    if live_360 and not any(channel.name == '360ТВ' for channel in result):
+        url = live_360['url']
+        result.insert(regional, StreamArchiveChannel(stream_slug(url), '360ТВ', url,
+                      Recorder.channel_headers(live_360), group='Основные', supports_archive=False))
     return tuple(result)
 
 
@@ -224,6 +236,8 @@ class StreamArchiveSession(ArchiveSession):
                 await _archive_retry_wait(delays[attempt], progress)
 
     async def probe(self, request, progress=None, *, quick=False):
+        if not self.channel.supports_archive:
+            raise ArchiveUnavailable('Для 360ТВ доступен только прямой эфир.')
         if not 0 < request.duration <= 4 * 3600 or request.end > datetime.now(MOSCOW):
             raise ValueError('Выберите прошедший интервал длительностью до 4 часов.')
         master_url = vod_url(self.channel.url, request.start, request.end)

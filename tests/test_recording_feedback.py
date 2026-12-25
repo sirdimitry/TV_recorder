@@ -125,6 +125,9 @@ class RecordingFeedbackTests(unittest.TestCase):
     def test_ui_updates_are_coalesced_until_refresh_runs(self):
         panel = object.__new__(RecordingPanel)
         panel._refresh_requested = Event()
+        panel._timer_second = None
+        panel.recorder = Mock()
+        panel.recorder.get_all_tasks.return_value = []
         panel.after = Mock()
         panel.refresh = Mock()
         for _ in range(100):

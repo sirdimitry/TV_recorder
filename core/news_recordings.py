@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from queue import Queue
 from threading import Thread
 
+from core.storage import StorageError
 from core.archive_catalog import channel_identity, normalized
 from core.tv_archive import ArchiveRequest, MAX_ARCHIVE_SECONDS
 from core.tv_news import MSK, NewsData, channel_names, matching_sources, resolve, times
@@ -51,6 +52,8 @@ class NewsRecordings:
         choices = []
         for provider in ('ngenix', 'ontvtime'):
             for channel in self.archive.catalog.get(provider, ()):
+                if not getattr(channel, 'supports_archive', True):
+                    continue
                 name, _, shift, region = channel_identity(channel)
                 if normalized(name).removesuffix(' hd').removesuffix(' sd') not in names:
                     continue
@@ -94,6 +97,20 @@ class NewsRecordings:
         else:
             self.data.jobs.append(job)
         self.data.save()
+        return True
+
+    def remove_scheduled(self, job_id):
+        job = next((item for item in self.data.jobs if item['id'] == job_id), None)
+        if job is None or job['state'] not in {'planned', 'waiting', 'checking', 'Ошибка', 'Частично'}:
+            return False
+        index = self.data.jobs.index(job)
+        self.data.jobs.pop(index)
+        try:
+            self.data.save()
+        except (OSError, StorageError):
+            self.data.jobs.insert(index, job)
+            raise
+        self.unschedule(job)
         return True
 
     def unschedule(self, job):
